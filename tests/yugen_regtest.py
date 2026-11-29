@@ -10,11 +10,15 @@ the Python (48,5) stratum miner:
 1. yolo mines blocks 30..34, across Yugen's activation at 32: every block accepted, the tip's
    branch id becomes 59474e30 (so the coinbase it built carries the right branch id).
 2. With a Yugen leaf transaction (a yewd-yugen deposit), a bundle (submitbundle; its proofs go in
-   the block's sidecar) and an ordinary transaction in the template, one block each for a Sapling
-   miner and a post-quantum miner (paired jobs, getcoinbasetemplatefor) and a transparent miner
-   (swap path): each block holds the template's Yugen transactions, keeps the node's record run,
-   and pays its miner exactly what the node's own coinbase pays the miner (vout[0] of the stock
-   coinbasetxn: subsidy - fund + every fee, the Yugen transfer fees included).
+   the block's sidecar) and an ordinary transaction in the template, one block each for a
+   post-quantum miner (paired job, getcoinbasetemplatefor), a transparent miner (swap path) and a
+   Sapling miner (paired). The post-quantum and transparent blocks hold the template's Yugen
+   transactions and pay their miner exactly what the node's own coinbase pays the node's
+   -mineraddress (K-1, rule CB-3: vout[0] = subsidy - fund + the other fees, and the miner's Yugen
+   fee income as its own output just before the record run), with the fund outputs and the run
+   unchanged. A Sapling miner gets no Yugen fee income (the lead architect's ruling on K-1): its
+   block leaves the Yugen transactions out, as ycashd does for a shielded -mineraddress, and pays
+   it vout[0] of the stock coinbase.
 3. A Yugen username (yqrf...) is refused at mining.authorize with the Yugen message.
 
   tests/yugen_regtest.py   (env: YELLOWBACK_WORKSPACE, YCASHD, YUGEN_LEAFVERIFY, YEWD_YUGEN, YOLO_BIN, STRATUM_MINER, PYTHON,
@@ -75,8 +79,11 @@ def compact(n):
 
 
 def bundle_tx(bundle):
-    return (struct.pack('<I', 4 | 0x80000000) + struct.pack('<I', 0x59474E47) + b'\x00\x00' + b'\x00' * 8 +
-            b'\x00' * 8 + b'\x00\x00\x00' + compact(len(bundle)) + bundle + b'\x00\x00').hex()
+    """v4 layout under the Yugen group, lock time 0, the spec 0.5.4 expiry (rule B1a: the first anchor
+    entry's height plus ANCHOR_WINDOW 96; below height 4096 that height is the slot times 16)."""
+    expiry = bundle[2] * 16 + 96
+    return (struct.pack('<I', 4 | 0x80000000) + struct.pack('<I', 0x59474E47) + b'\x00\x00' + b'\x00' * 4 +
+            struct.pack('<I', expiry) + b'\x00' * 8 + b'\x00\x00\x00' + compact(len(bundle)) + bundle + b'\x00\x00').hex()
 
 
 def zat(o):
@@ -157,8 +164,9 @@ def main():
         payee = rpc('validateaddress', rpc('getnewaddress'))['scriptPubKey']
         z_addr = rpc('z_getnewaddress', 'sapling')
         pq_addr = rpc('getnewaddress', 'pq')
-        miners = [('sapling', z_addr, None), ('pq', pq_addr, rpc('validateaddress', pq_addr)['scriptPubKey']),
-                  ('p2pkh', t_addr, rpc('validateaddress', t_addr)['scriptPubKey'])]
+        miners = [('pq', pq_addr, rpc('validateaddress', pq_addr)['scriptPubKey']),
+                  ('p2pkh', t_addr, rpc('validateaddress', t_addr)['scriptPubKey']), ('sapling', z_addr, None)]
+        node_script = rpc('validateaddress', mineraddress)['scriptPubKey']
 
         for i, (kind, user, script) in enumerate(miners):
             yugen = []
@@ -190,23 +198,33 @@ def main():
             check(all(y in ids for y in yugen) and plain in ids,
                   '%s: template holds the Yugen tx(s) and the ordinary tx' % kind)
             stock = rpc('decoderawtransaction', t['coinbasetxn']['data'])
-            want, tail = zat(stock['vout'][0]), [(zat(o), o['scriptPubKey']['hex']) for o in stock['vout'][1:]]
+            souts = [(zat(o), o['scriptPubKey']['hex']) for o in stock['vout']]
+            # the node's split of the template's Yugen fees (K-1): its own coinbase pays the income to its script
+            cbt = rpc('getcoinbasetemplatefor', mineraddress, {'previousblockhash': t['previousblockhash'], 'txids': ids})
+            income = cbt['yugenincome']
+            print('      %s: yugenincome %d, yugenrun %d, yugenwithheld %d' % (kind, income, cbt['yugenrun'], cbt['yugenwithheld']))
+            check(souts[0][1] == node_script and (income == 0 or [o for o in souts[1:] if o[1] == node_script][0][0] == income),
+                  '%s: the stock coinbase pays the node\'s Yugen income %d to its -mineraddress' % (kind, income))
             mine(user)
             blk = rpc('getblock', rpc('getbestblockhash'), 2)
             txids = [x['txid'] for x in blk['tx']]
-            check(blk['height'] == t['height'] and all(y in txids for y in yugen) and plain in txids,
-                  '%s: block %d mined by yolo with the Yugen tx(s)' % (kind, blk['height']))
             cb = blk['tx'][0]
             outs = [(zat(o), o['scriptPubKey']['hex']) for o in cb['vout']]
             if kind == 'sapling':
+                check(blk['height'] == t['height'] and not any(y in txids for y in yugen) and plain in txids,
+                      '%s: block %d mined by yolo without the Yugen tx(s), with the ordinary tx' % (kind, blk['height']))
                 paid = -cb.get('valueBalanceZat', round(cb['valueBalance'] * 1e8))
-                rest = outs
+                check(paid == souts[0][0], '%s: miner paid %d zat, the stock vout[0] %d' % (kind, paid, souts[0][0]))
+                fund = [o for o in souts[1:] if o[1] not in (node_script, payee)]
+                check(outs == fund, '%s: the transparent outputs are the stock fund outputs (%d), no Yugen tail' % (kind, len(fund)))
             else:
-                mine_out = [o for o in outs if o[1] == script]
-                paid = mine_out[0][0] if len(mine_out) == 1 else -1
-                rest = [o for o in outs if o[1] != script]
-            check(paid == want, '%s: miner paid %d zat, the node\'s coinbase pays %d' % (kind, paid, want))
-            check(rest == tail, '%s: the record run / fund outputs are the stock coinbase\'s (%d)' % (kind, len(tail)))
+                check(blk['height'] == t['height'] and all(y in txids for y in yugen) and plain in txids,
+                      '%s: block %d mined by yolo with the Yugen tx(s)' % (kind, blk['height']))
+                want = [(v, script if spk == node_script else spk) for v, spk in souts]
+                check(outs == want, '%s: the coinbase is the node\'s with the miner\'s script at vout[0] and the income' % kind)
+                paid = [v for v, spk in outs if spk == script]
+                check(paid == [souts[0][0]] + ([income] if income else []),
+                      '%s: miner paid %s zat (vout[0] %d, Yugen income %d)' % (kind, paid, souts[0][0], income))
 
         # 4. a transaction arriving mid-job is mined in the next block: yolo already has work for
         # this height; the test never asks for a template itself, so only yolo's own poll can pick it up.

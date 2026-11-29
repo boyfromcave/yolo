@@ -201,63 +201,126 @@ pub fn check_answer(t: &BlockTemplate, kind: &PayoutKind, txids: &[String], a: &
         }
     }
     // What the coinbase claims equals what the node's own coinbase for this template claims:
-    // subsidy plus every fee (both measured equal, note §10 run 1).
+    // subsidy plus every fee (both measured equal, note §10 run 1), less the Yugen fees the
+    // budget withholds (K-1, §13.3.5). A template that leaves transactions out (a Sapling pair,
+    // `BlockTemplate::without_yugen`) claims less than the node's own coinbase, built for all.
     let stock = hex::decode(&t.coinbasetxn.data).map_err(|e| format!("coinbasetxn.data is not hex: {}", e))?;
-    let stock_total = Coinbase::parse(&stock).map_err(|e| format!("coinbasetxn.data: {}", e))?.claimed_total().ok_or("the template's coinbase total overflows")?;
-    let claimed = cb.claimed_total().ok_or("the coinbase's total overflows")?;
-    if claimed != stock_total {
-        return Err(format!("the coinbase claims {} but the template's own coinbase claims {}", claimed, stock_total));
-    }
-    if a.subsidy.checked_add(a.fees) != Some(claimed) {
-        return Err(format!("subsidy {} plus fees {} is not the {} the coinbase claims", a.subsidy, a.fees, claimed));
-    }
-    if claimed.checked_sub(a.fund) != Some(a.amount) {
-        return Err(format!("amount {} is not the claimed {} less the fund {}", a.amount, claimed, a.fund));
-    }
-    // The fund output is the stock coinbase's (note §8.3, decision D-2): the node's own coinbase
-    // pays a transparent miner at vout[0], every further output is the fund share, and the
-    // returned coinbase carries exactly those outputs besides the miner's payout.
     let stock_cb = Coinbase::parse(&stock).map_err(|e| format!("coinbasetxn.data: {}", e))?;
-    if stock_cb.sapling_outputs != 0 || stock_cb.vout.is_empty() {
-        return Err("the template's own coinbase does not pay a transparent address at vout[0]".into());
+    let claimed = cb.claimed_total().ok_or("the coinbase's total overflows")?;
+    if t.left_out == 0 {
+        let stock_total = stock_cb.claimed_total().ok_or("the template's coinbase total overflows")?;
+        if claimed != stock_total {
+            return Err(format!("the coinbase claims {} but the template's own coinbase claims {}", claimed, stock_total));
+        }
     }
-    let stock_fund = stock_cb.vout[1..].iter().try_fold(0u64, |s, o| s.checked_add(o.value)).ok_or("the template's fund outputs overflow")?;
-    if a.fund != stock_fund {
-        return Err(format!("fund {} but the template's own coinbase carries {}", a.fund, stock_fund));
+    if a.subsidy.checked_add(a.fees).and_then(|v| v.checked_sub(a.yugenwithheld)) != Some(claimed) {
+        return Err(format!("subsidy {} plus fees {} less the withheld Yugen fees {} is not the {} the coinbase claims", a.subsidy, a.fees, a.yugenwithheld, claimed));
+    }
+    if claimed.checked_sub(a.fund).and_then(|v| v.checked_sub(a.yugenrun)) != Some(a.amount) {
+        return Err(format!("amount {} is not the claimed {} less the fund {} and the Yugen record run {}", a.amount, claimed, a.fund, a.yugenrun));
+    }
+    if a.yugenincome > a.amount {
+        return Err(format!("the Yugen fee income {} is more than the amount {}", a.yugenincome, a.amount));
     }
     match (a.fundrule.as_str(), a.fund) {
         ("none", 0) => {}
         ("mandated" | "optional", f) if f > 0 => {}
         (rule, f) => return Err(format!("fundrule {} does not fit fund {}", rule, f)),
     }
-    for o in &stock_cb.vout[1..] {
-        if !cb.vout.iter().any(|v| v == o) {
-            return Err(format!("the fund output of {} zat to {} is missing", o.value, hex::encode(&o.script_pubkey)));
-        }
+    // The layout (ycash6 `CreateCoinbaseTransaction`, K-1): the transparent miner's output at
+    // vout[0] (none for Sapling), the fund outputs, the miner's Yugen fee income (CB-3: exactly
+    // `yugenincome`, to the miner's script, only when above 0), then the record run (CB-1,
+    // totalling `yugenrun`). The node's own coinbase has the same layout with the pool's script.
+    if stock_cb.sapling_outputs != 0 || stock_cb.vout.is_empty() {
+        return Err("the template's own coinbase does not pay a transparent address at vout[0]".into());
     }
-    let transparent = cb.transparent_total().ok_or("the coinbase's outputs overflow")?;
+    if *kind == PayoutKind::Sapling && a.yugenincome > 0 {
+        return Err(format!("a Sapling payout cannot carry the Yugen fee income {} (rule CB-3 pays it to a transparent script)", a.yugenincome));
+    }
+    let head = usize::from(*kind != PayoutKind::Sapling);
+    if head == 1 && (cb.sapling_outputs != 0 || cb.value_balance != 0) {
+        return Err("a transparent or post-quantum payout carries no shielded part".into());
+    }
+    if cb.vout.len() < head {
+        return Err(format!("no output pays the amount {} to the miner's script", a.amount));
+    }
+    let income_outs = usize::from(a.yugenincome > 0);
+    let run_len = tail_len(&cb.vout[head..], a.yugenrun)?;
+    if cb.vout.len() < head + run_len + income_outs {
+        return Err(format!("the coinbase has {} outputs, too few for the Yugen fee income and the record run", cb.vout.len()));
+    }
+    let fund_end = cb.vout.len() - run_len - income_outs;
+    let fund_outs = &cb.vout[head..fund_end];
+    let run_outs = &cb.vout[cb.vout.len() - run_len..];
+    let fund_total = fund_outs.iter().try_fold(0u64, |s, o| s.checked_add(o.value)).ok_or("the fund outputs overflow")?;
+    // The fund outputs are the stock coinbase's (note §8.3, decision D-2), right after its vout[0].
+    if t.left_out == 0 {
+        // The same transactions: the stock coinbase's tail is the same income and run.
+        let stock_run = tail_len(&stock_cb.vout[1..], a.yugenrun).map_err(|e| format!("the template's own coinbase: {}", e))?;
+        if stock_cb.vout.len() < 1 + stock_run + income_outs {
+            return Err("the template's own coinbase has no room for the Yugen fee income and the record run".into());
+        }
+        let stock_fund_end = stock_cb.vout.len() - stock_run - income_outs;
+        if income_outs == 1 && stock_cb.vout[stock_fund_end].value != a.yugenincome {
+            return Err(format!("yugenincome {} but the template's own coinbase pays {}", a.yugenincome, stock_cb.vout[stock_fund_end].value));
+        }
+        if stock_cb.vout[stock_cb.vout.len() - stock_run..] != *run_outs {
+            return Err("the Yugen record run is not the template's own coinbase's".into());
+        }
+        let stock_fund = stock_cb.vout[1..stock_fund_end].iter().try_fold(0u64, |s, o| s.checked_add(o.value)).ok_or("the template's fund outputs overflow")?;
+        if a.fund != stock_fund {
+            return Err(format!("fund {} but the template's own coinbase carries {}", a.fund, stock_fund));
+        }
+        for o in &stock_cb.vout[1..stock_fund_end] {
+            if !fund_outs.iter().any(|v| v == o) {
+                return Err(format!("the fund output of {} zat to {} is missing", o.value, hex::encode(&o.script_pubkey)));
+            }
+        }
+    } else if stock_cb.vout.get(1..1 + fund_outs.len()) != Some(fund_outs) {
+        return Err("the fund outputs are not the template's own coinbase's".into());
+    }
     match kind {
         PayoutKind::Sapling => {
             if cb.sapling_outputs != 1 || cb.value_balance.checked_neg() != i64::try_from(a.amount).ok() {
                 return Err(format!("a Sapling payout must be one Sapling output of the amount {} (has {} outputs, valueBalance {})", a.amount, cb.sapling_outputs, cb.value_balance));
             }
-            if transparent != a.fund {
-                return Err(format!("the transparent outputs total {}, not the fund {}", transparent, a.fund));
-            }
         }
         PayoutKind::Pq(spk) | PayoutKind::P2pkh(spk) | PayoutKind::P2sh(spk) => {
-            if cb.sapling_outputs != 0 || cb.value_balance != 0 {
-                return Err("a transparent or post-quantum payout carries no shielded part".into());
+            let head_value = a.amount - a.yugenincome;
+            if cb.vout[0].script_pubkey != *spk || cb.vout[0].value != head_value {
+                return Err(format!("no output pays the amount {} to the miner's script at vout[0]", head_value));
             }
-            if !cb.vout.iter().any(|o| o.script_pubkey == *spk && o.value == a.amount) {
-                return Err(format!("no output pays the amount {} to the miner's script", a.amount));
-            }
-            if transparent.checked_sub(a.amount) != Some(a.fund) {
-                return Err(format!("the outputs besides the payout total {}, not the fund {}", transparent.saturating_sub(a.amount), a.fund));
+            if income_outs == 1 && (cb.vout[fund_end].script_pubkey != *spk || cb.vout[fund_end].value != a.yugenincome) {
+                return Err(format!("the Yugen fee income {} is not paid to the miner's script just before the record run", a.yugenincome));
             }
         }
     }
+    if fund_total != a.fund {
+        return Err(format!("the outputs besides the payout total {}, not the fund {}", fund_total, a.fund));
+    }
     Ok(Checked { coinbase, flags })
+}
+
+/// How many of the last outputs of `outs` total `run` exactly: the record run (CB-1), every value
+/// of which is above 0, so the shortest such tail is the only one. 0 for a run of 0.
+fn tail_len(outs: &[crate::tx::TxOut], run: u64) -> Result<usize, String> {
+    let mut sum = 0u64;
+    for (n, o) in outs.iter().rev().enumerate() {
+        if sum == run {
+            return Ok(n);
+        }
+        if o.value == 0 {
+            return Err(format!("a zero-value output in the tail before the Yugen record run of {} is complete", run));
+        }
+        sum = sum.checked_add(o.value).ok_or("the record run overflows")?;
+        if sum > run {
+            break;
+        }
+    }
+    if sum == run {
+        return Ok(outs.len());
+    }
+    Err(format!("no tail of the coinbase's outputs totals the Yugen record run {}", run))
 }
 
 /// One template's transaction set and one coinbase built for exactly that set and one address.
@@ -476,6 +539,16 @@ impl Pairs {
     }
 }
 
+/// The template a payout of `kind` is paired with: the node's own, or for a Sapling payout that
+/// template without its Yugen transactions (`BlockTemplate::without_yugen`; the lead architect's
+/// ruling on K-1: a Sapling-paid miner gets no Yugen fee income).
+pub fn template_for(kind: &PayoutKind, t: &Arc<BlockTemplate>) -> Arc<BlockTemplate> {
+    match kind {
+        PayoutKind::Sapling => t.without_yugen().map(Arc::new).unwrap_or_else(|| t.clone()),
+        _ => t.clone(),
+    }
+}
+
 /// Why an entry needs a new pair for `r`, if it does; lower sorts first.
 fn need(e: &Entry, r: &TemplateRef, now: Instant) -> Option<u8> {
     if e.subscribers == 0 || e.in_flight {
@@ -499,7 +572,14 @@ fn need(e: &Entry, r: &TemplateRef, now: Instant) -> Option<u8> {
 /// then new quotes, then changed transaction sets; within each, the address whose current pair
 /// is the oldest (one without a pair before any with one, the longest subscribed first). The
 /// address string never decides, so under load the same addresses do not always lose.
+#[cfg(test)]
 fn order(m: &HashMap<String, Entry>, r: &TemplateRef, now: Instant) -> Vec<String> {
+    order_for(m, r, r, now)
+}
+
+/// [`order`], with `shielded` the reference a Sapling entry is measured against (its template
+/// leaves the Yugen transactions out, [`template_for`]).
+fn order_for(m: &HashMap<String, Entry>, r: &TemplateRef, shielded: &TemplateRef, now: Instant) -> Vec<String> {
     let mut wanted: Vec<(u8, (bool, Instant), &String)> = m
         .iter()
         .filter_map(|(a, e)| {
@@ -507,7 +587,7 @@ fn order(m: &HashMap<String, Entry>, r: &TemplateRef, now: Instant) -> Vec<Strin
                 None => (false, e.subscribed_at),
                 Some(p) => (true, p.built_at),
             };
-            need(e, r, now).map(|p| (p, age, a))
+            need(e, if e.kind == PayoutKind::Sapling { shielded } else { r }, now).map(|p| (p, age, a))
         })
         .collect();
     wanted.sort();
@@ -563,11 +643,13 @@ pub fn refresh(state: &State) {
         }
     };
     let r = TemplateRef::of(&template);
+    let shielded = template_for(&PayoutKind::Sapling, &template);
+    let shielded_ref = if Arc::ptr_eq(&shielded, &template) { r.clone() } else { TemplateRef::of(&shielded) };
     let now = Instant::now();
     let mut started = Vec::new();
     {
         let mut m = state.pairs.entries();
-        for address in order(&m, &r, now) {
+        for address in order_for(&m, &r, &shielded_ref, now) {
             let Ok(permit) = state.pairs.permits.clone().try_acquire_owned() else { break };
             let e = m.get_mut(&address).expect("listed above");
             e.in_flight = true;
@@ -576,6 +658,7 @@ pub fn refresh(state: &State) {
         }
     }
     for (address, kind, permit) in started {
+        let (template, r) = if kind == PayoutKind::Sapling { (&shielded, &shielded_ref) } else { (&template, &r) };
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (src, a, prev, txids) = (source.clone(), address.clone(), r.previousblockhash.clone(), r.txids.clone());
         let spawned = std::thread::Builder::new().name("yolo-coinbase".into()).spawn(move || {
@@ -738,6 +821,9 @@ mod tests {
             fundrule: "none".into(),
             fees: 489,
             amount: 625_000_489,
+            yugenincome: 0,
+            yugenrun: 0,
+            yugenwithheld: 0,
             txcount: 2,
             flags: String::new(),
             sigops: 0,
@@ -859,6 +945,9 @@ mod tests {
             fundrule: "optional".into(),
             fees: 490,
             amount: 593_750_490,
+            yugenincome: 0,
+            yugenrun: 0,
+            yugenwithheld: 0,
             txcount: 2,
             flags: t.coinbaseaux.flags.clone(),
             sigops: 2,
@@ -995,6 +1084,123 @@ mod tests {
         assert_eq!(need(&e, &next, now), Some(0), "another template is asked for at once");
         e.subscribers = 0;
         assert_eq!(need(&e, &next, now), None);
+    }
+
+    const NODE_INCOME: u64 = 300;
+    const RUN: u64 = 100;
+    const WITHHELD: u64 = 50;
+
+    /// K-1: template 111 where part of the 489 zatoshi of fees are Yugen fees: 50 withheld (the
+    /// canary reserve), the miner's income 300 (CB-3) and a record run of 100 (CB-1). The node's
+    /// coinbase: vout[0] = subsidy + the 39 other fees, the income to its own script, the run.
+    fn k1_template() -> (BlockTemplate, Vec<u8>) {
+        let mut t = template(include_str!("../tests/vectors/regtest-template-111-nofund.json"));
+        let mut cb = Coinbase::parse(&hex::decode(&t.coinbasetxn.data).unwrap()).unwrap();
+        let node = cb.vout[0].script_pubkey.clone();
+        cb.vout[0].value = 625_000_000 + 489 - WITHHELD - NODE_INCOME - RUN;
+        cb.vout.push(crate::tx::TxOut { value: NODE_INCOME, script_pubkey: node.clone() });
+        let prover = hex::decode("76a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac").unwrap();
+        cb.vout.push(crate::tx::TxOut { value: RUN, script_pubkey: prover });
+        t.coinbasetxn.data = hex::encode(cb.serialize());
+        (t, node)
+    }
+
+    /// The answer for a post-quantum miner: the node's coinbase with the miner's script in place of
+    /// the node's at vout[0] and at the income output, built from `cb`.
+    fn k1_answer(t: &BlockTemplate, cb: &Coinbase) -> CoinbaseFor {
+        let data = cb.serialize();
+        let mut h = dsha256(&data);
+        h.reverse();
+        CoinbaseFor {
+            data: hex::encode(&data),
+            hash: hex::encode(h),
+            addresstype: "pq".into(),
+            sigops: 1,
+            amount: 625_000_000 + 489 - WITHHELD - RUN,
+            yugenincome: NODE_INCOME,
+            yugenrun: RUN,
+            yugenwithheld: WITHHELD,
+            ..sapling_answer(t)
+        }
+    }
+
+    fn pq_coinbase(t: &BlockTemplate, node: &[u8], pq: &[u8]) -> Coinbase {
+        let mut cb = Coinbase::parse(&hex::decode(&t.coinbasetxn.data).unwrap()).unwrap();
+        for o in cb.vout.iter_mut().filter(|o| o.script_pubkey == node) {
+            o.script_pubkey = pq.to_vec();
+        }
+        cb
+    }
+
+    /// The paired path against ycash6's K-1 coinbase: the withheld fees, the income output and the
+    /// record run.
+    #[test]
+    fn a_pq_pair_carries_the_yugen_income_and_run() {
+        let (t, node) = k1_template();
+        let pq = pq_script();
+        let kind = PayoutKind::Pq(pq.clone());
+        let cb = pq_coinbase(&t, &node, &pq);
+        let good = k1_answer(&t, &cb);
+        check_answer(&t, &kind, &t.txids(), &good).unwrap();
+        let refused = |a: &CoinbaseFor, what: &str| {
+            let e = check_answer(&t, &kind, &t.txids(), a).unwrap_err();
+            assert!(e.contains(what), "expected {:?} in {:?}", what, e);
+        };
+        // a node that did not report the withheld fees
+        refused(&CoinbaseFor { yugenwithheld: 0, ..good.clone() }, "withheld");
+        // the income left at the node's script: refused
+        let mut left = cb.clone();
+        left.vout[1].script_pubkey = node.clone();
+        refused(&k1_answer(&t, &left), "Yugen fee income 300 is not paid to the miner's script");
+        // the income merged into vout[0]: refused
+        let mut merged = cb.clone();
+        merged.vout[0].value += NODE_INCOME;
+        merged.vout.remove(1);
+        refused(&k1_answer(&t, &merged), "too few for the Yugen fee income");
+        // an income that is not the stock coinbase's
+        refused(&CoinbaseFor { yugenincome: 299, ..good.clone() }, "yugenincome 299 but the template's own coinbase pays 300");
+        // the run paid elsewhere, or a run total the coinbase has no tail for
+        let mut moved = cb.clone();
+        moved.vout[2].script_pubkey[5] ^= 1;
+        refused(&k1_answer(&t, &moved), "record run is not the template's own");
+        refused(&CoinbaseFor { yugenrun: 99, amount: good.amount + 1, ..good.clone() }, "totals the Yugen record run 99");
+        // a Sapling answer cannot carry Yugen income
+        let plain = template(include_str!("../tests/vectors/regtest-template-111-nofund.json"));
+        let s = sapling_answer(&plain);
+        let e = check_answer(&plain, &PayoutKind::Sapling, &plain.txids(), &CoinbaseFor { yugenincome: 1, ..s }).unwrap_err();
+        assert!(e.contains("cannot carry the Yugen fee income"), "{}", e);
+    }
+
+    /// A Sapling pair leaves the Yugen transactions out, and every transaction spending from one,
+    /// as ycashd does for a shielded `-mineraddress`; the node's answer for the rest is accepted.
+    #[test]
+    fn a_sapling_pair_leaves_the_yugen_transactions_out() {
+        let base = template(include_str!("../tests/vectors/regtest-template-111-nofund.json"));
+        let mut t = base.clone();
+        let mut leaf = (*t.transactions[0]).clone();
+        leaf.data = format!("04000080474e4759{}", &leaf.data[16..]);
+        leaf.hash = "11".repeat(32);
+        leaf.fee = Some(1000);
+        assert!(leaf.is_yugen() && !t.transactions[0].is_yugen());
+        let mut child = (*t.transactions[1]).clone();
+        child.hash = "22".repeat(32);
+        child.fee = Some(7);
+        child.depends = vec![2];
+        let mut last = (*t.transactions[1]).clone();
+        last.depends = vec![1];
+        t.transactions = vec![t.transactions[0].clone(), Arc::new(leaf), Arc::new(child), Arc::new(last)];
+        let t = Arc::new(t);
+        let s = template_for(&PayoutKind::Sapling, &t);
+        assert_eq!(s.left_out, 2);
+        assert_eq!(s.txids(), base.txids());
+        assert_eq!(s.transactions[1].depends, vec![1], "re-indexed into the kept transactions");
+        assert!(Arc::ptr_eq(&template_for(&PayoutKind::Pq(pq_script()), &t), &t), "a transparent or PQ pair keeps every transaction");
+        let a = sapling_answer(&s);
+        check_answer(&s, &PayoutKind::Sapling, &s.txids(), &a).unwrap();
+        assert!(check_answer(&t, &PayoutKind::Sapling, &t.txids(), &CoinbaseFor { txcount: 4, ..a }).unwrap_err().contains("fees"));
+        // nothing to leave out: the same template
+        let plain = Arc::new(base);
+        assert!(Arc::ptr_eq(&template_for(&PayoutKind::Sapling, &plain), &plain));
     }
 }
 

@@ -130,7 +130,17 @@ pub fn build_coinbase(t: &BlockTemplate, policy: &Policy, p: &BuildParams) -> Re
         Some(fixed) => fixed.script_pubkey.as_slice(),
         None => p.miner_script_pubkey.ok_or("no --payout: the miner's scriptPubKey is needed (authorize first)")?,
     };
-    cb.vout[0].script_pubkey = spk.to_vec();
+    // Yugen (K-1, rule CB-3): the miner's Yugen fee income is its own output of exactly that
+    // value just before the record run, paid by the node to the same script as vout[0] (its
+    // `-mineraddress`); it is the miner's too, so it gets the same script. It is the first output
+    // after vout[0] with that script: the fund outputs pay the fund's script, and the run follows
+    // the income. The value is never touched. (Were the pool's `-mineraddress` also the pay
+    // script of a prover in the run, a block with no income would have that run output taken for
+    // it: the node's `-mineraddress` must be an address of its own.)
+    let node_script = std::mem::replace(&mut cb.vout[0].script_pubkey, spk.to_vec());
+    if let Some(income) = cb.vout.iter_mut().skip(1).find(|o| o.script_pubkey == node_script) {
+        income.script_pubkey = spk.to_vec();
+    }
     let script_sig = cb.script_sig.clone();
     Ok(BuiltCoinbase { data: cb.serialize(), script_sig, text_truncated_to: truncated })
 }
@@ -675,5 +685,50 @@ mod tests {
         assert_eq!(t.transactions[0].proof_bytes(), 3);
         assert_eq!(t.transactions[0].weight(), t.transactions[0].size() + 3);
         assert!(proof_section(&[&TemplateTx { proofs: vec!["0g".into()], ..(*t.transactions[0]).clone() }]).is_err());
+    }
+
+    /// K-1 (rule CB-3): the node's coinbase for a template with Yugen transactions, as ycash6
+    /// builds it: vout[0] to its `-mineraddress`, the fund share, the miner's Yugen fee income
+    /// to the same script, then the record run.
+    fn k1_template(income: u64, run: &[(u64, &str)]) -> BlockTemplate {
+        let mut t = template();
+        let mut cb = Coinbase::parse(&hex::decode(&t.coinbasetxn.data).unwrap()).unwrap();
+        let node = cb.vout[0].script_pubkey.clone();
+        if income > 0 {
+            cb.vout.push(crate::tx::TxOut { value: income, script_pubkey: node });
+        }
+        for (v, spk) in run {
+            cb.vout.push(crate::tx::TxOut { value: *v, script_pubkey: hex::decode(spk).unwrap() });
+        }
+        t.coinbasetxn.data = hex::encode(cb.serialize());
+        t
+    }
+
+    const PROVER_SPK: &str = "76a914aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa88ac";
+
+    #[test]
+    fn swap_path_pays_the_yugen_income_to_the_miner() {
+        let spk = hex::decode(MINER_SPK).unwrap();
+        let t = k1_template(300, &[(200, PROVER_SPK), (100, NODE_SPK)]);
+        let stock = Coinbase::parse(&hex::decode(&t.coinbasetxn.data).unwrap()).unwrap();
+        for pol in [policy(None, None), policy(fixed(MINER_SPK), Some(TEXT))] {
+            let cb = Coinbase::parse(&build_coinbase(&t, &pol, &params(Some(&spk))).unwrap().data).unwrap();
+            assert_eq!(cb.vout.len(), 5);
+            assert_eq!(cb.vout[0].script_pubkey, spk);
+            assert_eq!(cb.vout[1], stock.vout[1], "the fund share is untouched");
+            assert_eq!((cb.vout[2].value, &cb.vout[2].script_pubkey), (300, &spk), "the income is the miner's");
+            // the run is untouched, a prover paid at the node's own script included
+            assert_eq!(cb.vout[3..], stock.vout[3..]);
+            assert_eq!(cb.claimed_total(), stock.claimed_total());
+        }
+        // no income (m = 0): only vout[0] moves; the run stays
+        let t = k1_template(0, &[(200, PROVER_SPK)]);
+        let stock = Coinbase::parse(&hex::decode(&t.coinbasetxn.data).unwrap()).unwrap();
+        let cb = Coinbase::parse(&build_coinbase(&t, &policy(None, None), &params(Some(&spk))).unwrap().data).unwrap();
+        assert_eq!(cb.vout[0].script_pubkey, spk);
+        assert_eq!(cb.vout[1..], stock.vout[1..]);
+        // --payout <the node's own address>: byte for byte the node's coinbase
+        let t = k1_template(300, &[(200, PROVER_SPK)]);
+        assert_eq!(hex::encode(build_coinbase(&t, &policy(fixed(NODE_SPK), None), &params(None)).unwrap().data), t.coinbasetxn.data);
     }
 }

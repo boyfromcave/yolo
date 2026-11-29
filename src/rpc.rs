@@ -265,6 +265,16 @@ pub struct CoinbaseFor {
     pub fundrule: String,
     pub fees: u64,
     pub amount: u64,
+    /// Yugen (K-1, spec rule CB-3): of `amount`, the miner's Yugen fee income, its own output to
+    /// the miner's script just before the record run (0: no such output). Absent before K-1.
+    #[serde(default)]
+    pub yugenincome: u64,
+    /// The total of the record run, the coinbase's last outputs (the provers' pay).
+    #[serde(default)]
+    pub yugenrun: u64,
+    /// The Yugen fees no coinbase output may claim (the canary reserve's, §13.3.5).
+    #[serde(default)]
+    pub yugenwithheld: u64,
     pub txcount: usize,
     pub flags: String,
     pub sigops: u32,
