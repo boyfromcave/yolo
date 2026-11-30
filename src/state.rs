@@ -453,7 +453,7 @@ mod tests {
     fn serve(g: &mut Inner, parent: &str, height: u32) {
         let mut t: BlockTemplate = serde_json::from_str(include_str!("../tests/vectors/regtest-template-105.json")).unwrap();
         t.previousblockhash = parent.into();
-        t.height = height.into();
+        t.height = height;
         g.template = Some(Arc::new(t));
         g.forget_passed_parent();
     }
