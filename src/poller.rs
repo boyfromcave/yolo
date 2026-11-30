@@ -66,6 +66,7 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     if g.template.is_some() && !was_down && (g.key == key || (txset_only && recent)) {
         g.template = Some(std::sync::Arc::new(template));
         g.template_at = Some(Instant::now());
+        g.forget_passed_parent();
         see_tip(&mut g);
         return false;
     }
@@ -86,6 +87,7 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     g.key_at = Some(Instant::now());
     g.template = Some(std::sync::Arc::new(template));
     g.template_at = Some(Instant::now());
+    g.forget_passed_parent();
     see_tip(&mut g);
     g.generation += 1;
     let generation = g.generation;
