@@ -174,9 +174,11 @@ pub fn check_answer(t: &BlockTemplate, kind: &PayoutKind, txids: &[String], a: &
     if a.txcount != txids.len() {
         return Err(format!("txcount {} but {} transaction ids were sent", a.txcount, txids.len()));
     }
+    // `fees` is the named transactions' full mempool fees; the template states each bundle's
+    // fee less its skipped transfers' fees (beta5), so the two differ by `yugenwithheld`.
     let fees = t.fee_total()?;
-    if a.fees != fees {
-        return Err(format!("fees {} but the template's transactions pay {}", a.fees, fees));
+    if a.fees.checked_sub(a.yugenwithheld) != Some(fees) {
+        return Err(format!("fees {} less the withheld Yugen fees {} but the template's transactions pay {}", a.fees, a.yugenwithheld, fees));
     }
     if a.addresstype != kind.name() {
         return Err(format!("addresstype {} but the miner's address is {}", a.addresstype, kind.name()));
@@ -1095,6 +1097,9 @@ mod tests {
     /// coinbase: vout[0] = subsidy + the 39 other fees, the income to its own script, the run.
     fn k1_template() -> (BlockTemplate, Vec<u8>) {
         let mut t = template(include_str!("../tests/vectors/regtest-template-111-nofund.json"));
+        // beta5: the template states a bundle's fee less its skipped transfers' fees.
+        let bundle = t.transactions.iter_mut().find(|x| x.fee.unwrap_or(0) >= WITHHELD as i64).unwrap();
+        Arc::make_mut(bundle).fee = Some(bundle.fee.unwrap() - WITHHELD as i64);
         let mut cb = Coinbase::parse(&hex::decode(&t.coinbasetxn.data).unwrap()).unwrap();
         let node = cb.vout[0].script_pubkey.clone();
         cb.vout[0].value = 625_000_000 + 489 - WITHHELD - NODE_INCOME - RUN;
