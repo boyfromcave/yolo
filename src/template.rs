@@ -30,7 +30,15 @@ pub struct TemplateTx {
     /// are block data"), not part of `data`; absent for every other transaction.
     #[serde(default)]
     pub proofs: Vec<String>,
+    /// The 1-based indexes, in the template's `transactions`, of the transactions this one spends
+    /// from (`getblocktemplate`'s `depends`).
+    #[serde(default)]
+    pub depends: Vec<usize>,
 }
+
+/// The Yugen transaction version group (`YUGEN_VERSION_GROUP_ID`, ycash6
+/// `src/primitives/transaction.h`): a leaf transfer or a bundle.
+pub const YUGEN_VERSION_GROUP_ID: u32 = 0x5947_4E47;
 
 impl TemplateTx {
     /// The transaction's bytes in the block.
@@ -47,6 +55,12 @@ impl TemplateTx {
     /// commits to. Equal to its size for a transaction without proofs.
     pub fn weight(&self) -> usize {
         self.size() + self.proof_bytes()
+    }
+
+    /// Whether it is a Yugen transaction: overwintered, in the Yugen version group.
+    pub fn is_yugen(&self) -> bool {
+        let word = |at: usize| self.data.get(at..at + 8).and_then(|h| hex::decode(h).ok()).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_le_bytes);
+        matches!((word(0), word(8)), (Some(h), Some(g)) if h & crate::tx::OVERWINTERED_FLAG != 0 && g == YUGEN_VERSION_GROUP_ID)
     }
 }
 
@@ -107,6 +121,10 @@ pub struct BlockTemplate {
     /// The block's signature-operation limit (`MAX_BLOCK_SIGOPS`); the coinbase counts toward it.
     #[serde(default)]
     pub sigoplimit: Option<u64>,
+    /// Set on a template derived by [`BlockTemplate::without_yugen`]: how many of the node's
+    /// transactions it leaves out (its `coinbasetxn` is still the node's, for all of them).
+    #[serde(skip)]
+    pub left_out: usize,
 }
 
 /// What must change for miners to receive new work.
@@ -213,6 +231,40 @@ impl BlockTemplate {
                 }
             }
         }
+    }
+
+    /// The template a shielded (Sapling) payout is paired with: every Yugen transaction left out,
+    /// and every transaction that spends from one left out (`depends`), as ycashd's own assembler
+    /// does for a shielded `-mineraddress` (K-1: a Sapling coinbase has no transparent script for
+    /// the miner's Yugen fee income, rule CB-3). None when there is nothing to leave out.
+    pub fn without_yugen(&self) -> Option<BlockTemplate> {
+        let mut dropped = vec![false; self.transactions.len()];
+        for (i, tx) in self.transactions.iter().enumerate() {
+            dropped[i] = tx.is_yugen() || tx.depends.iter().any(|&d| d >= 1 && d <= i && dropped[d - 1]);
+        }
+        let n = dropped.iter().filter(|&&d| d).count();
+        if n == 0 {
+            return None;
+        }
+        let mut t = self.clone();
+        let mut new_index = vec![0usize; self.transactions.len()];
+        let mut kept = Vec::with_capacity(self.transactions.len() - n);
+        for (i, tx) in self.transactions.iter().enumerate() {
+            if dropped[i] {
+                continue;
+            }
+            new_index[i] = kept.len() + 1;
+            if tx.depends.is_empty() {
+                kept.push(tx.clone());
+            } else {
+                let mut moved = (**tx).clone();
+                moved.depends = tx.depends.iter().filter_map(|&d| new_index.get(d.wrapping_sub(1)).copied().filter(|&x| x > 0)).collect();
+                kept.push(Arc::new(moved));
+            }
+        }
+        t.transactions = kept;
+        t.left_out = self.left_out + n;
+        Some(t)
     }
 
     pub fn flags_bytes(&self) -> Result<Vec<u8>, String> {

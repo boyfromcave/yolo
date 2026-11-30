@@ -2,6 +2,18 @@
 
 ## Unreleased — beta4
 
+- Yugen K-1 (ycash6 WP-2, spec rule CB-3): the node's coinbase carries the miner's Yugen fee
+  income as its own output just before the record run, and claims only part of the Yugen fees.
+  Swap path: the income output (the first after `vout[0]` with the node's `-mineraddress` script)
+  gets the miner's script too, so a transparent miner receives its Yugen income. Paired path:
+  `getcoinbasetemplatefor`'s `yugenincome`, `yugenrun` and `yugenwithheld` are read (0 when absent)
+  and every answer is checked against the new layout (claim = subsidy + fees - withheld; amount =
+  claim - fund - run; the run and the income are the stock coinbase's). A Sapling miner gets no Yugen
+  income (the lead architect's ruling): its pair leaves the Yugen transactions, and every
+  transaction spending from one, out, as ycashd does for a shielded `-mineraddress`.
+- `tests/yugen_regtest.py` against the K-1 node: the post-quantum and transparent blocks pay the
+  miner `vout[0]` and the Yugen income, a Sapling block holds no Yugen transaction; bundles carry
+  the spec 0.5.4 expiry (rule B1a).
 - Tag v2 (rpcversion 11, a post-quantum payout key): yolo's tag reader decodes the 49-byte v2 tag
   (`31 YED! 02`, payout scheme and 32-byte key hash) beside v1, first occurrence deciding, as the
   node does; the log line names the version and the payee scheme, and `/status` gains `tagVersion`

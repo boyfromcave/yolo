@@ -149,6 +149,21 @@ impl Inner {
             _ => false,
         }
     }
+
+    /// Called whenever the poller stores a template: once the node serves a template on any
+    /// parent other than `accepted_parent`, it has moved past that parent (onto the accepted
+    /// block, or a sibling or a deeper fork), and the marker has done its job. Forgetting it
+    /// there means a later rollback (`invalidateblock`, a reorg) that makes the old parent the
+    /// tip again yields fresh work instead of every template being judged stale forever.
+    pub fn forget_passed_parent(&mut self) {
+        let moved = match (&self.template, &self.accepted_parent) {
+            (Some(t), Some(parent)) => crate::codec::reverse_hex(&t.previousblockhash) != *parent,
+            _ => false,
+        };
+        if moved {
+            self.accepted_parent = None;
+        }
+    }
 }
 
 pub struct Shared {
@@ -398,5 +413,103 @@ impl Shared {
             o.insert("paceCandidates".into(), serde_json::json!(g.pacer.candidates_total));
         }
         status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::reverse_hex;
+
+    const P: &str = "04f9b48cdb86490d6c7f9f0c5fbf8409cfacc9800a37fe6642f5c260b4cde5f9";
+    const A: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const S: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn inner() -> Inner {
+        Inner {
+            template: None,
+            key: ChangeKey::default(),
+            key_at: None,
+            template_at: None,
+            generation: 0,
+            node_up: true,
+            miners: 0,
+            connections: 0,
+            clients_seen: 0,
+            last_tag_kind: "none",
+            last_tag: None,
+            last_verdict: String::new(),
+            accepted: 0,
+            rejected: 0,
+            stale: 0,
+            high_hash: 0,
+            shares: 0,
+            accepted_parent: None,
+            pacer: crate::pace::Pacer::new(std::time::Duration::ZERO),
+        }
+    }
+
+    /// Stores a template on `parent` (RPC order) the way `poller::apply_template` does.
+    fn serve(g: &mut Inner, parent: &str, height: u32) {
+        let mut t: BlockTemplate = serde_json::from_str(include_str!("../tests/vectors/regtest-template-105.json")).unwrap();
+        t.previousblockhash = parent.into();
+        t.height = height;
+        g.template = Some(Arc::new(t));
+        g.forget_passed_parent();
+    }
+
+    /// `Shared::block_accepted` for a job built on `parent` (RPC order).
+    fn accept(g: &mut Inner, parent: &str) {
+        g.accepted_parent = Some(reverse_hex(parent));
+    }
+
+    #[test]
+    fn a_late_template_on_the_extended_parent_stays_stale() {
+        let mut g = inner();
+        serve(&mut g, P, 105);
+        accept(&mut g, P);
+        assert!(g.template_stale());
+        // The poller asks again before the node has rolled its template: still the old parent.
+        serve(&mut g, P, 105);
+        assert!(g.template_stale());
+        serve(&mut g, P, 105);
+        assert!(g.template_stale());
+        // The node moves onto the accepted block.
+        serve(&mut g, A, 106);
+        assert!(!g.template_stale());
+        assert!(g.accepted_parent.is_none());
+    }
+
+    #[test]
+    fn a_rollback_to_the_extended_parent_gives_fresh_work() {
+        let mut g = inner();
+        serve(&mut g, P, 105);
+        accept(&mut g, P);
+        serve(&mut g, A, 106);
+        // `invalidateblock` of the accepted block: the old parent is the tip again.
+        serve(&mut g, P, 105);
+        assert!(!g.template_stale());
+        // A block accepted on the restored tip arms the marker again, as before.
+        accept(&mut g, P);
+        assert!(g.template_stale());
+    }
+
+    #[test]
+    fn a_rollback_to_a_sibling_gives_fresh_work() {
+        let mut g = inner();
+        serve(&mut g, P, 105);
+        accept(&mut g, P);
+        // A reorg onto a sibling of the accepted block, served before or after the accepted block.
+        serve(&mut g, S, 106);
+        assert!(!g.template_stale());
+        let mut g = inner();
+        serve(&mut g, P, 105);
+        accept(&mut g, P);
+        serve(&mut g, A, 106);
+        serve(&mut g, S, 106);
+        assert!(!g.template_stale());
+        // And back to the old parent after the sibling.
+        serve(&mut g, P, 105);
+        assert!(!g.template_stale());
     }
 }
