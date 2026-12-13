@@ -401,6 +401,9 @@ impl Shared {
             "shareRatio": self.limits.share_ratio,
             "uptimeSeconds": self.started.elapsed().as_secs(),
             "minBlockInterval": g.pacer.interval().as_secs(),
+            // PQREADY: the node's rule at the template's height (null where the network has none)
+            // and whether that template pays post-quantum outputs only.
+            "pqcoinbase": g.template.as_ref().and_then(|t| t.pqcoinbase.map(|r| serde_json::json!({ "step": r.step, "step1height": r.step1height, "step2height": r.step2height, "pqOnly": t.pq_only() }))),
         });
         if g.pacer.enabled() {
             // Only with --min-block-interval: without it the document is the one it always was,

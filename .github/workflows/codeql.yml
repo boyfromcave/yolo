@@ -6,7 +6,7 @@ name: codeql
 # what a PR introduces).
 on:
   push:
-    branches: [upgrade/vault, upgrade/yugen]
+    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
   pull_request:
   schedule:
     - cron: '29 4 * * 1'

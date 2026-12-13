@@ -47,6 +47,43 @@ fn see_tip(g: &mut crate::state::Inner) {
     }
 }
 
+/// Logs the PQREADY coinbase step when it changes (and on the first template): the step, the two
+/// heights, and what a fixed `--payout` that is not post-quantum means for the operator.
+fn log_pq_step(state: &State, previous: Option<&BlockTemplate>, t: &BlockTemplate) {
+    let step = |t: &BlockTemplate| {
+        t.pqcoinbase.map(|_| {
+            if t.pq_only() {
+                2
+            } else if t.pq_grace() {
+                1
+            } else {
+                0
+            }
+        })
+    };
+    let now = step(t);
+    if previous.map(step) == Some(now) {
+        return;
+    }
+    let Some(r) = t.pqcoinbase else { return };
+    let fixed_legacy = state.policy.payout.as_ref().filter(|p| !crate::pq::is_pq_script(&p.script_pubkey));
+    match now {
+        Some(2) => {
+            info!("PQREADY step 2 at height {}: every coinbase output must pay a post-quantum address; miners with other payout addresses are refused", t.height);
+            if let Some(p) = fixed_legacy {
+                error!("--payout {} is not a post-quantum address: no job is built from step 2; {}", p.address, crate::pq::PQ_PAYOUT_FIX);
+            }
+        }
+        Some(1) => {
+            info!("PQREADY step 1 (grace period) at height {}: post-quantum and legacy payout addresses are accepted until {} (step 2)", t.height, r.step2_text());
+            if let Some(p) = fixed_legacy {
+                warn!("--payout {} is not a post-quantum address: it stops working at {} (step 2); {}", p.address, r.step2_text(), crate::pq::PQ_PAYOUT_FIX);
+            }
+        }
+        _ => info!("PQREADY coinbase rule: step 0 at height {} (step 1 from {}, step 2 from {})", t.height, r.step1height, r.step2height),
+    }
+}
+
 /// Applies a freshly fetched template; returns true when miners need new work.
 pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     let key = template.change_key();
@@ -59,6 +96,7 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     }
     let was_down = !g.node_up;
     g.node_up = true;
+    log_pq_step(state, g.template.as_deref(), &template);
     // Only the transaction set changed, and recently new work went out: keep the jobs for now
     // (the key keeps its old txset, so a later poll sends the work).
     let txset_only = g.key.height == key.height && g.key.flags == key.flags && g.key.target == key.target && g.key.light_client_root == key.light_client_root;
@@ -94,7 +132,14 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     // Log the tag on every template change by building a probe job under the policy (a
     // placeholder payout script stands in for the username when there is no `--payout`).
     let t = g.template.clone().unwrap();
-    let probe = BuildParams { job_id: "probe".into(), miner_script_pubkey: Some(&[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]), now: job_time(&t) };
+    // From PQREADY step 2 the placeholder is a post-quantum script, as every username then is.
+    const P2PKH_PLACEHOLDER: [u8; 25] = [0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac];
+    let mut pq_placeholder = [0u8; crate::pq::PQ_SCRIPT_LEN];
+    pq_placeholder[0] = 0x20;
+    pq_placeholder[33] = 0x52;
+    pq_placeholder[34] = crate::pq::OP_CHECKPQSIG;
+    let placeholder: &[u8] = if t.pq_only() { &pq_placeholder } else { &P2PKH_PLACEHOLDER };
+    let probe = BuildParams { job_id: "probe".into(), miner_script_pubkey: Some(placeholder), now: job_time(&t) };
     match build_work(&t, &state.policy, state.equihash, &probe) {
         Ok(w) => {
             g.last_tag_kind = w.tag_kind();

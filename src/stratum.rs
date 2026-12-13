@@ -63,6 +63,16 @@ struct Job {
     issued: std::time::Instant,
 }
 
+/// PQREADY step 2 (`only`): the refusal for a payout address that is not post-quantum, naming
+/// the fix; None for a PQ address, and before step 2.
+pub fn pq_refusal(only: bool, rule: Option<crate::pq::PqCoinbase>, kind: &PayoutKind) -> Option<String> {
+    if !only || matches!(kind, PayoutKind::Pq(_)) {
+        return None;
+    }
+    let when = rule.map(|r| r.step2_text()).unwrap_or_else(|| "this block".into());
+    Some(format!("Invalid address: from {} (PQREADY step 2) this pool pays post-quantum addresses only, not {}; {}", when, kind.name(), crate::pq::PQ_FIX))
+}
+
 pub fn make_nonce1(client_index: u64) -> String {
     let mut random = [0u8; NONCE1_SIZE - 2];
     if getrandom::fill(&mut random).is_err() {
@@ -408,9 +418,10 @@ impl Client {
                     Action::Disconnect
                 }
             };
-            if let Action::Continue = action {
-                self.pump(&state, &mut out);
-            }
+            let action = match action {
+                Action::Continue => self.pump(&state, &mut out),
+                a => a,
+            };
             if !out.is_empty() {
                 if wr.write_all(out.as_bytes()).await.is_err() {
                     break;
@@ -432,13 +443,28 @@ impl Client {
 
     /// The Perl main loop's per-client branch: set the target for a miner that needs one, then
     /// hand out work to a miner that is authorized, targeted and idle.
-    fn pump(&mut self, state: &State, out: &mut String) {
+    fn pump(&mut self, state: &State, out: &mut String) -> Action {
         if !self.auth {
-            return;
+            return Action::Continue;
+        }
+        if let Some(kind) = self.payout.as_ref() {
+            // PQREADY step 2 reached while this miner mines to an address that is not
+            // post-quantum: it gets no more work, and is told why if it authorizes again.
+            let why = state.lock().template.as_ref().and_then(|t| pq_refusal(t.pq_only(), t.pqcoinbase, kind));
+            if let Some(why) = why {
+                warn!("miner {}: {} disconnected: {}", self.index, shown(&self.address), why);
+                return Action::Disconnect;
+            }
         }
         if self.is_paired() {
-            return self.pump_paired(state, out);
+            self.pump_paired(state, out);
+            return Action::Continue;
         }
+        self.pump_swap(state, out);
+        Action::Continue
+    }
+
+    fn pump_swap(&mut self, state: &State, out: &mut String) {
         let g = state.lock();
         let Some(template) = g.template.as_ref() else { return };
         if g.template_stale() {
@@ -626,6 +652,26 @@ impl Client {
                             state.authorize_refund(self.peer.ip());
                         } else {
                             state.cache_address(&address, Some(kind.clone()));
+                        }
+                        let rule = state.lock().template.as_ref().map(|t| (t.pq_only(), t.pq_grace(), t.pqcoinbase));
+                        if let Some(why) = rule.and_then(|(only, _, r)| pq_refusal(only, r, &kind)) {
+                            out.push_str(&msg_auth_failed(&id, &why));
+                            warn!("miner {}: {} refused: {}", self.index, shown(&address), why);
+                            return Action::Disconnect;
+                        }
+                        if let Some((_, true, Some(r))) = rule {
+                            if !matches!(kind, PayoutKind::Pq(_)) {
+                                // Stratum has no warning a miner sees at authorize (and
+                                // client.show_message is unknown to some miners): the log says it.
+                                warn!(
+                                    "miner {}: {} is a {} address: accepted during the PQREADY grace period, refused from {} (step 2); the miner should {}",
+                                    self.index,
+                                    shown(&address),
+                                    kind.name(),
+                                    r.step2_text(),
+                                    crate::pq::PQ_FIX
+                                );
+                            }
                         }
                         if kind.is_paired() && (state.coinbase.is_none() || !state.pairs.available()) {
                             let why = format!("Invalid address: this pool cannot pay {} addresses now (its node does not serve getcoinbasetemplatefor)", kind.name());
@@ -1004,6 +1050,23 @@ mod tests {
         assert!(!refused(ERR_LOW_DIFFICULTY, "high-hash"));
         assert!(!refused(ERR_DUPLICATE, "duplicate"));
         assert!(!refused(ERR_STALE, "job-full"));
+    }
+
+    #[test]
+    fn pq_refusals_name_the_fix() {
+        let r = Some(crate::pq::PqCoinbase { step: 2, step1height: 100, step2height: 200 });
+        let pq = PayoutKind::Pq(vec![0x20; 35]);
+        let legacy = PayoutKind::P2pkh(vec![0x76; 25]);
+        assert_eq!(pq_refusal(true, r, &pq), None);
+        assert_eq!(pq_refusal(false, r, &legacy), None, "before step 2 every kind is paid");
+        for kind in [legacy, PayoutKind::P2sh(vec![0xa9; 23]), PayoutKind::Sapling] {
+            let why = pq_refusal(true, r, &kind).unwrap();
+            assert!(why.starts_with("Invalid address: from block 200 (PQREADY step 2)"), "{}", why);
+            assert!(why.contains(kind.name()) && why.contains("sqf") && why.contains("getnewaddress pq"), "{}", why);
+            assert!(!why.contains('"') && !why.contains('\\'), "written into a JSON string as is");
+            let line = msg_auth_failed(&serde_json::json!(2), &why);
+            assert!(serde_json::from_str::<serde_json::Value>(line.trim()).is_ok(), "{}", line);
+        }
     }
 
     #[test]

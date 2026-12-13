@@ -141,6 +141,21 @@ pub fn build_coinbase(t: &BlockTemplate, policy: &Policy, p: &BuildParams) -> Re
     if let Some(income) = cb.vout.iter_mut().skip(1).find(|o| o.script_pubkey == node_script) {
         income.script_pubkey = spk.to_vec();
     }
+    if t.pq_only() {
+        // PQREADY step 2: never a job whose coinbase the node would refuse. A fixed --payout
+        // that is not post-quantum is the operator's to fix; a username was refused at
+        // mining.authorize already, so this is the last guard (and catches a fund output).
+        if let Some(fixed) = policy.payout.as_ref().filter(|f| !crate::pq::is_pq_script(&f.script_pubkey)) {
+            let when = t.pqcoinbase.map(|r| r.step2_text()).unwrap_or_default();
+            return Err(format!(
+                "--payout {} is not a post-quantum address and from {} (PQREADY step 2) every coinbase output must pay one; no job is built: {}",
+                fixed.address,
+                when,
+                crate::pq::PQ_PAYOUT_FIX
+            ));
+        }
+        crate::pq::check_coinbase_pq_only(&cb).map_err(|e| format!("no job: {}", e))?;
+    }
     let script_sig = cb.script_sig.clone();
     Ok(BuiltCoinbase { data: cb.serialize(), script_sig, text_truncated_to: truncated })
 }
@@ -234,6 +249,9 @@ pub fn build_paired_work(t: &BlockTemplate, coinbase: &[u8], flags: &[u8], polic
             truncated = Some(rebuilt.text_used);
         }
         cb.script_sig = rebuilt.script_sig;
+    }
+    if t.pq_only() {
+        crate::pq::check_coinbase_pq_only(&cb).map_err(|e| format!("no paired job: {}", e))?;
     }
     let script_sig = cb.script_sig.clone();
     let data = if policy.text.is_some() { cb.serialize() } else { coinbase.to_vec() };
@@ -389,6 +407,69 @@ mod tests {
         let built = build_coinbase(t, pol, p).unwrap();
         assert!(w.transactions[2..].starts_with(&hex::encode(&built.data)));
         Coinbase::parse(&built.data).unwrap()
+    }
+
+    /// A post-quantum (FN-DSA-512) key-hash script.
+    fn pq_spk() -> Vec<u8> {
+        let mut s = vec![0x20];
+        s.extend([9u8; 32]);
+        s.extend([0x52, 0xc2]);
+        s
+    }
+
+    /// The no-fund template (the node drops the fund output from step 2) under a PQREADY rule.
+    fn with_rule(step: i64, s1: i64, s2: i64) -> BlockTemplate {
+        let mut t: BlockTemplate = serde_json::from_str(include_str!("../tests/vectors/regtest-template-111-nofund.json")).unwrap();
+        t.pqcoinbase = Some(crate::pq::PqCoinbase { step, step1height: s1, step2height: s2 });
+        t
+    }
+
+    /// PQREADY: before step 2 every payout builds as before; from step 2 a coinbase pays
+    /// post-quantum outputs only, or no job is built, and a fixed --payout that is not PQ is
+    /// refused with the operator's fix.
+    #[test]
+    fn pqready_coinbase_steps() {
+        let legacy = hex::decode(MINER_SPK).unwrap();
+        let pq = pq_spk();
+        for (step, s1, s2) in [(0, 200, 300), (1, 100, 300), (1, 100, -1)] {
+            let t = with_rule(step, s1, s2);
+            assert!(!t.pq_only());
+            assert!(build_work(&t, &policy(None, None), Equihash::REGTEST, &params(Some(&legacy))).is_ok(), "step {}: a legacy username", step);
+            assert!(build_work(&t, &policy(fixed(NODE_SPK), None), Equihash::REGTEST, &params(None)).is_ok(), "step {}: a legacy --payout", step);
+        }
+        assert!(with_rule(1, 100, 300).pq_grace());
+        for t in [with_rule(2, 100, 111), with_rule(1, 100, 111)] {
+            assert!(t.pq_only(), "step 2 stated, or height 111 >= step2height 111");
+            let w = build_work(&t, &policy(None, None), Equihash::REGTEST, &params(Some(&pq))).unwrap();
+            let cb = coinbase_of(&w, &t, &policy(None, None), &params(Some(&pq)));
+            assert!(cb.vout.iter().all(|o| o.value == 0 || crate::pq::is_pq_script(&o.script_pubkey)));
+            let e = build_work(&t, &policy(None, None), Equihash::REGTEST, &params(Some(&legacy))).unwrap_err();
+            assert!(e.contains("bad-cb-pq-only-output-not-pq"), "{}", e);
+            let e = build_work(&t, &policy(fixed(NODE_SPK), None), Equihash::REGTEST, &params(None)).unwrap_err();
+            assert!(e.contains("--payout fixed is not a post-quantum address") && e.contains("block 111") && e.contains("getnewaddress pq"), "{}", e);
+            let pq_payout = Some(Payout { address: "rqf...".into(), script_pubkey: pq.clone() });
+            assert!(build_work(&t, &policy(pq_payout, Some(TEXT)), Equihash::REGTEST, &params(None)).is_ok(), "a PQ --payout, --text too");
+        }
+        // a fund output (here the 105 template's) left in the node's coinbase at step 2 is
+        // refused, not mined
+        let mut t = template();
+        t.pqcoinbase = Some(crate::pq::PqCoinbase { step: 2, step1height: 100, step2height: 105 });
+        let e = build_work(&t, &policy(None, None), Equihash::REGTEST, &params(Some(&pq))).unwrap_err();
+        assert!(e.contains("output 1") && e.contains("bad-cb-pq-only-output-not-pq"), "{}", e);
+    }
+
+    /// A paired job at step 2: a coinbase with a Sapling output or a legacy output is refused.
+    #[test]
+    fn pqready_paired_coinbase_step_2() {
+        let t = with_rule(2, 100, 111);
+        let stock = hex::decode(&t.coinbasetxn.data).unwrap();
+        let e = build_paired_work(&t, &stock, &[], &policy(None, None), Equihash::REGTEST, &params(None)).unwrap_err();
+        assert!(e.contains("no paired job") && e.contains("not post-quantum"), "{}", e);
+        let mut cb = Coinbase::parse(&stock).unwrap();
+        cb.vout[0].script_pubkey = pq_spk();
+        assert!(build_paired_work(&t, &cb.serialize(), &[], &policy(None, None), Equihash::REGTEST, &params(None)).is_ok());
+        let before = with_rule(1, 100, 300);
+        assert!(build_paired_work(&before, &stock, &[], &policy(None, None), Equihash::REGTEST, &params(None)).is_ok(), "grace: a legacy paired coinbase is still mined");
     }
 
     #[test]

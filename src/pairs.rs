@@ -88,7 +88,10 @@ impl PayoutKind {
         if v.isvalid {
             let spk = hex::decode(v.script_pubkey.as_deref()?).ok()?;
             if v.pqscheme.is_some() {
-                return Some(PayoutKind::Pq(spk));
+                // PQREADY: the node's script must be the 35-byte PQ key-hash script, and the
+                // scheme it states the one the script carries.
+                let scheme_ok = v.pqscheme.and_then(|n| u8::try_from(n).ok()).is_some_and(|n| matches!(n, 1 | 2) && spk.get(33) == Some(&(0x50 + n)));
+                return (crate::pq::is_pq_script(&spk) && scheme_ok).then_some(PayoutKind::Pq(spk));
             }
             return match spk.as_slice() {
                 [0x76, 0xa9, 0x14, .., 0x88, 0xac] if spk.len() == 25 => Some(PayoutKind::P2pkh(spk)),
@@ -652,8 +655,13 @@ pub fn refresh(state: &State) {
     {
         let mut m = state.pairs.entries();
         for address in order_for(&m, &r, &shielded_ref, now) {
-            let Ok(permit) = state.pairs.permits.clone().try_acquire_owned() else { break };
             let e = m.get_mut(&address).expect("listed above");
+            if template.pq_only() && !matches!(e.kind, PayoutKind::Pq(_)) {
+                // PQREADY step 2: the node pays post-quantum addresses only; the miner is
+                // disconnected by its connection (`stratum::pq_refusal`).
+                continue;
+            }
+            let Ok(permit) = state.pairs.permits.clone().try_acquire_owned() else { break };
             e.in_flight = true;
             e.last_request = Some(now);
             started.push((address, e.kind.clone(), permit));
@@ -794,6 +802,17 @@ mod tests {
         let k = PayoutKind::classify(&va(true, Some(&pq), Some(2)), None).unwrap();
         assert_eq!(k, PayoutKind::Pq(hex::decode(&pq).unwrap()));
         assert!(k.is_paired() && k.swap_script().is_none());
+        // PQREADY: the node's answer for the guide's address (`doc/pool-operators-pq-payouts.md`)
+        let guide = "20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f51c2";
+        let a = crate::pq::decode_address("sqs2P8rNuNEFmknw4pjAvESK43xu98ugkHSg2fsVziEHPtvnuUCai").unwrap();
+        assert_eq!(hex::encode(a.script()), guide);
+        assert_eq!(PayoutKind::classify(&va(true, Some(guide), Some(1)), None), Some(PayoutKind::Pq(a.script())));
+        // a PQ answer whose script is not the 35-byte key-hash script, or whose scheme is not the
+        // script's, is refused
+        assert!(PayoutKind::classify(&va(true, Some(guide), Some(2)), None).is_none(), "scheme 2 but OP_1 in the script");
+        assert!(PayoutKind::classify(&va(true, Some(&guide[..68]), Some(1)), None).is_none());
+        assert!(PayoutKind::classify(&va(true, Some(p2pkh), Some(1)), None).is_none());
+        assert!(PayoutKind::classify(&va(true, Some(&format!("20{}53c2", "11".repeat(32))), Some(3)), None).is_none());
         assert_eq!(PayoutKind::classify(&va(true, Some(p2pkh), None), None).unwrap().swap_script(), Some(&hex::decode(p2pkh).unwrap()[..]));
         // a script of no known shape, and a valid answer without a script, are refused
         assert!(PayoutKind::classify(&va(true, Some(&pq), None), None).is_none());

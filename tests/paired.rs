@@ -1059,3 +1059,86 @@ async fn pacing_stops_the_pool_when_the_node_comes_back_on_mainnet() {
     let g = state.lock();
     assert!(!g.node_up && g.generation == generation, "no work was built from the mainnet template");
 }
+
+impl Miner {
+    /// Whether the pool closes this connection within `ms` (lines before the close are skipped).
+    async fn closed(&mut self, ms: u64) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.rd.next_line()).await {
+                Ok(Ok(Some(_))) => continue,
+                Ok(Ok(None)) | Ok(Err(_)) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// PQREADY (ycashd 6.25.0): during step 1 every kind is accepted; when the template reaches step 2
+/// the transparent and the Sapling miners are disconnected, a new one is refused at
+/// mining.authorize with the fix in the message, the post-quantum miner keeps mining, its block
+/// pays post-quantum outputs only, and no coinbase is asked for a Sapling address any more.
+#[tokio::test]
+async fn pqready_step_2_pays_post_quantum_only() {
+    let pool = start(None, true, Duration::ZERO, 2).await;
+    let rule = |step: i64| json!({ "step": step, "step1height": 100, "step2height": 112 });
+    pool.template.lock().unwrap().as_object_mut().unwrap().insert("pqcoinbase".into(), rule(1));
+    // a new parent so that the poller sends work for the template with the rule
+    pool.template.lock().unwrap()["previousblockhash"] = json!(format!("{:062x}cc", 1));
+    wait_for_status(&pool, |s| s["pqcoinbase"]["step"] == json!(1)).await;
+    assert_eq!(status(pool.status).await["pqcoinbase"], json!({ "step": 1, "step1height": 100, "step2height": 112, "pqOnly": false }));
+
+    let mut tm = Miner::connect(pool.addr).await;
+    assert_eq!(tm.authorize(T_ADDR).await["result"], json!(true), "grace: a transparent address is accepted");
+    let mut zm = Miner::connect(pool.addr).await;
+    assert_eq!(zm.authorize(Z_ADDR).await["result"], json!(true), "grace: a Sapling address is accepted");
+    let mut pm = Miner::connect(pool.addr).await;
+    assert_eq!(pm.authorize(PQ_ADDR).await["result"], json!(true));
+    let j = tm.job_on(&pool.template).await;
+    assert_eq!(tm.submit(10, &j).await["result"], json!(true), "grace: a legacy coinbase is mined");
+
+    // step 2 at the next template (height 111, step2height 111)
+    {
+        let mut t = pool.template.lock().unwrap();
+        t["pqcoinbase"] = json!({ "step": 2, "step1height": 100, "step2height": 111 });
+        t["previousblockhash"] = json!(format!("{:062x}dd", 2));
+    }
+    assert!(tm.closed(5000).await, "the transparent miner is disconnected at step 2");
+    assert!(zm.closed(5000).await, "the Sapling miner is disconnected at step 2");
+    wait_for_status(&pool, |s| s["pqcoinbase"]["pqOnly"] == json!(true)).await;
+    let asked_before = pool.source.as_ref().unwrap().calls().len();
+    let j = pm.job_on(&pool.template).await;
+    assert_eq!(pm.submit(11, &j).await["result"], json!(true));
+    let block = pool.submitted.lock().unwrap().last().unwrap().clone();
+    let t: Value = serde_json::from_str(POOL_TEMPLATE).unwrap();
+    let stock = Coinbase::parse(&hex::decode(t["coinbasetxn"]["data"].as_str().unwrap()).unwrap()).unwrap();
+    // the PQ script is 35 bytes where the stock coinbase's P2PKH one is 25
+    let (cb, _, _) = split_block(&block, stock.serialize().len() + 10);
+    let cb = Coinbase::parse(&hex::decode(&cb).unwrap()).unwrap();
+    assert_eq!(cb.sapling_outputs, 0);
+    assert!(cb.vout.iter().all(|o| o.value == 0 || yolo::pq::is_pq_script(&o.script_pubkey)), "every output with value is post-quantum");
+    assert_eq!(cb.vout[0].script_pubkey, pq_spk(PQ_ADDR));
+
+    for (user, kind) in [(T_ADDR.to_string(), "p2pkh"), (format!("{}.rig-1", Z_ADDR), "sapling")] {
+        let mut m = Miner::connect(pool.addr).await;
+        let a = m.authorize(&user).await;
+        let why = a["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(a["result"], json!(false), "{}", user);
+        assert!(why.starts_with("Invalid address: from block 111 (PQREADY step 2)") && why.contains(kind) && why.contains("getnewaddress pq"), "{}", why);
+    }
+    let mut again = Miner::connect(pool.addr).await;
+    assert_eq!(again.authorize(PQ_ADDR).await["result"], json!(true), "a post-quantum address is accepted at step 2");
+    let calls = pool.source.as_ref().unwrap().calls();
+    assert!(calls[asked_before..].iter().all(|(a, _, _)| a == PQ_ADDR), "from step 2 only the post-quantum address is asked for: {:?}", calls[asked_before..].iter().map(|c| &c.0).collect::<Vec<_>>());
+}
+
+async fn wait_for_status(pool: &Pool, ok: impl Fn(&Value) -> bool) {
+    for _ in 0..250 {
+        if ok(&status(pool.status).await) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("status never matched: {}", status(pool.status).await);
+}
