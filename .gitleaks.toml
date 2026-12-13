@@ -1,0 +1,8 @@
+# gitleaks configuration (the `gitleaks` job of .github/workflows/secops.yml; SECURITY-CI.md).
+# The default rule set, plus one path allowlist, as in the node repositories.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test vectors copied from the node (pq_address_vectors.json: post-quantum addresses of fixed test key hashes such as all zeros); public Base58 strings, never keys."
+paths = ['''^tests/vectors/[^/]+_vectors\.json$''']
