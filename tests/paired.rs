@@ -70,7 +70,8 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     let mut error = Value::Null;
                     // Test switches, keys of the template object: `x-test-down` (getblocktemplate
                     // gets no answer), `x-test-submit-fail-once` (the next submitblock gets no
-                    // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow).
+                    // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow),
+                    // `x-test-no-falcon` (getcoinbasetemplatefor refuses an `rqf` address: no Falcon height).
                     let method = body["method"].as_str().unwrap_or("").to_string();
                     let switch = |k: &str| template.lock().unwrap().get(k).cloned().unwrap_or(Value::Null);
                     if method == "getblocktemplate" && switch("x-test-down") == json!(true) {
@@ -115,6 +116,11 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                         "validateaddress" => json!({ "isvalid": false }),
                         "z_validateaddress" if a.starts_with("yregtestsapling1") => json!({ "isvalid": true, "address_type": "sapling" }),
                         "z_validateaddress" => json!({ "isvalid": false }),
+                        "getcoinbasetemplatefor" if a.starts_with("rqf") && switch("x-test-no-falcon") == json!(true) => {
+                            let RpcError::Node { code, message } = scheme_inactive(&template.lock().unwrap()) else { unreachable!() };
+                            error = json!({ "code": code, "message": message });
+                            Value::Null
+                        }
                         _ => {
                             error = json!({ "code": -32601, "message": "Method not found" });
                             Value::Null
@@ -144,6 +150,9 @@ enum Mode {
     NoMethod,
     /// The node's `coinbase-does-not-fit` refusal (code -1, the string both C++ lines return).
     DoesNotFit,
+    /// The refusal of an address whose signature scheme is not active at the height (both node
+    /// lines' text): FN-DSA-512 on a regtest with no Falcon height.
+    SchemeInactive,
 }
 
 struct FakeSource {
@@ -172,6 +181,11 @@ impl FakeSource {
     fn calls(&self) -> Vec<(String, String, Vec<String>)> {
         self.calls.lock().unwrap().clone()
     }
+}
+
+/// The nodes' refusal of a post-quantum address whose signature scheme is not active.
+fn scheme_inactive(t: &Value) -> RpcError {
+    RpcError::Node { code: -5, message: format!("Address type cannot receive a coinbase at height {}: pq (the address's signature scheme is not active at that height)", t["height"]) }
 }
 
 /// A malformed fixture, as an error of the fake call (the fakes return `Result`, so they do not panic).
@@ -242,6 +256,7 @@ impl CoinbaseSource for FakeSource {
             Mode::WrongFees => answer(&t, address, previousblockhash, txids).map(|a| CoinbaseFor { fees: a.fees.wrapping_sub(1), ..a }),
             Mode::NoMethod => Err(RpcError::Node { code: -32601, message: "Method not found".into() }),
             Mode::DoesNotFit => Err(RpcError::Node { code: -1, message: "coinbase-does-not-fit: block size 2000377 exceeds 2000000".into() }),
+            Mode::SchemeInactive => Err(scheme_inactive(&t)),
             Mode::Good => answer(&t, address, previousblockhash, txids),
         };
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -267,14 +282,19 @@ async fn start(text: Option<&str>, source: bool, delay: Duration, concurrency: u
 }
 
 async fn start_limits(text: Option<&str>, source: bool, delay: Duration, limits: yolo::Limits) -> Pool {
+    start_with(text, None, source, delay, limits, |_| {}).await
+}
+
+async fn start_with(text: Option<&str>, payout: Option<&str>, source: bool, delay: Duration, limits: yolo::Limits, setup: impl FnOnce(&mut Value)) -> Pool {
     let template = Arc::new(Mutex::new(serde_json::from_str::<Value>(POOL_TEMPLATE).unwrap()));
+    setup(&mut template.lock().unwrap());
     let submitted = Arc::new(Mutex::new(Vec::new()));
     let node = fake_node(template.clone(), submitted.clone()).await;
     let fake = source.then(|| FakeSource::new(template.clone(), delay));
     let config = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         status_bind: Some("127.0.0.1:0".parse().unwrap()),
-        payout: None,
+        payout: payout.map(String::from),
         text: text.map(|t| t.as_bytes().to_vec()),
         no_flags: false,
         password: None,
@@ -428,7 +448,8 @@ async fn three_kinds_on_one_pool() {
     assert_eq!(cb.vout[0].value, 625_000_489);
 
     let calls = pool.source.as_ref().unwrap().calls();
-    assert!(calls.iter().all(|(a, _, ids)| (a == Z_ADDR || a == PQ_ADDR) && ids.len() == 2), "only paired miners ask, with the bare address: {:?}", calls);
+    // (an FN-DSA-512 username is also checked once at mining.authorize, naming no transactions)
+    assert!(calls.iter().all(|(a, _, ids)| (a == Z_ADDR || a == PQ_ADDR) && (ids.len() == 2 || (a == PQ_ADDR && ids.is_empty()))), "only paired miners ask, with the bare address: {:?}", calls);
     let st = status(pool.status).await;
     assert_eq!(st["minersByKind"], json!({ "p2pkh": 1, "p2sh": 0, "pq": 1, "sapling": 1, "fixed": 0 }), "{}", st);
     let z = st["minerList"].as_array().unwrap().iter().find(|m| m["kind"] == "sapling").unwrap().clone();
@@ -1141,4 +1162,56 @@ async fn wait_for_status(pool: &Pool, ok: impl Fn(&Value) -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("status never matched: {}", status(pool.status).await);
+}
+
+/// An FN-DSA-512 username on a node that refuses the scheme at the height (regtest with no Falcon
+/// height) is refused at mining.authorize with the fix; once the node pays one, the scheme is known
+/// active and no further check is made.
+#[tokio::test]
+async fn an_inactive_scheme_username_is_refused_at_authorize() {
+    let pool = start(None, true, Duration::ZERO, 2).await;
+    let source = pool.source.as_ref().unwrap();
+    *source.mode.lock().unwrap() = Mode::SchemeInactive;
+    let mut m = Miner::connect(pool.addr).await;
+    let a = m.authorize(PQ_ADDR).await;
+    let why = a["error"].as_str().unwrap_or_default().to_string();
+    assert_eq!(a["result"], json!(false), "{}", a);
+    assert!(why.starts_with("Invalid address: the network does not admit FN-DSA-512") && why.contains("rqs"), "{}", why);
+    assert_eq!(source.calls().last().map(|c| c.2.len()), Some(0), "the check names no transactions");
+
+    *source.mode.lock().unwrap() = Mode::Good;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize(PQ_ADDR).await["result"], json!(true), "the node now pays it");
+    *source.mode.lock().unwrap() = Mode::SchemeInactive;
+    let asked = source.calls().len();
+    let mut m2 = Miner::connect(pool.addr).await;
+    assert_eq!(m2.authorize(PQ_ADDR).await["result"], json!(true), "the scheme is known active at this height");
+    assert!(source.calls()[asked..].iter().all(|c| !c.2.is_empty()), "no further scheme check at authorize");
+}
+
+/// A fixed FN-DSA-512 --payout on a node that refuses the scheme: no job is built; once the node
+/// stops refusing it (a new parent), jobs are built again.
+#[tokio::test]
+async fn an_inactive_scheme_payout_builds_no_job() {
+    let pool = start_with(None, Some(PQ_ADDR), false, Duration::ZERO, yolo::Limits::default(), |t| {
+        t.as_object_mut().unwrap().insert("x-test-no-falcon".into(), json!(true));
+    })
+    .await;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize("w").await["result"], json!(true), "a worker name under --payout");
+    assert!(m.notify(1500).await.is_none(), "no job pays an inactive scheme");
+    {
+        let mut t = pool.template.lock().unwrap();
+        let o = t.as_object_mut().unwrap();
+        o.remove("x-test-no-falcon");
+        // a new block: a new parent and header root (the change key)
+        o.insert("previousblockhash".into(), json!(format!("{:062x}ee", 3)));
+        for k in ["lightclientroothash", "finalsaplingroothash", "blockcommitmentshash"] {
+            if o.contains_key(k) {
+                o.insert(k.into(), json!(format!("{:062x}ef", 3)));
+            }
+        }
+    }
+    let j = m.job_on(&pool.template).await;
+    assert_eq!(m.submit(12, &j).await["result"], json!(true));
 }

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -195,6 +196,10 @@ pub struct Shared {
     authorize_rate: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     address_cache: Mutex<HashMap<String, (Instant, AddressAnswer)>>,
     miner_list: Mutex<HashMap<u64, MinerInfo>>,
+    /// The lowest height at which the node has been seen to admit an FN-DSA-512 payout (a
+    /// `getcoinbasetemplatefor` answer for one), -1 before that. The Falcon height is fixed per
+    /// network, so the scheme is admitted at every height from there.
+    falcon_seen_at: AtomicI64,
 }
 
 pub type State = Arc<Shared>;
@@ -238,6 +243,7 @@ impl Shared {
             connection_permits: Arc::new(Semaphore::new(limits.max_connections)),
             submit_permits: Semaphore::new(limits.submits_in_flight),
             limits,
+            falcon_seen_at: AtomicI64::new(-1),
             per_ip: Mutex::new(HashMap::new()),
             authorize_rate: Mutex::new(HashMap::new()),
             address_cache: Mutex::new(HashMap::new()),
@@ -313,6 +319,18 @@ impl Shared {
     }
 
     /// A cached `validateaddress` answer for `address`, if still fresh.
+    /// Whether the node is known to admit FN-DSA-512 payouts at `height` ([`Shared::saw_falcon`]).
+    pub fn falcon_known_active(&self, height: u32) -> bool {
+        let at = self.falcon_seen_at.load(Ordering::Relaxed);
+        at >= 0 && i64::from(height) >= at
+    }
+
+    /// The node has paid an FN-DSA-512 address at `height`.
+    pub fn saw_falcon(&self, height: u32) {
+        let h = i64::from(height);
+        let _ = self.falcon_seen_at.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| (at < 0 || h < at).then_some(h));
+    }
+
     pub fn cached_address(&self, address: &str) -> Option<AddressAnswer> {
         let m = self.address_cache.lock().unwrap_or_else(|e| e.into_inner());
         m.get(address).filter(|(at, _)| at.elapsed() < self.limits.address_cache_ttl).map(|(_, spk)| spk.clone())

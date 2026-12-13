@@ -31,7 +31,10 @@ pub const PQ_SCRIPT_LEN: usize = 35;
 /// quotes or backslashes: it is written into a JSON string as is.
 pub const PQ_FIX: &str = "mine to a post-quantum address (sqf... or sqs...; tqf/tqs on testnet, rqf/rqs on regtest) made with getnewaddress pq";
 /// How an operator fixes a `--payout` that is not PQ.
-pub const PQ_PAYOUT_FIX: &str = "restart yolo with --payout set to a post-quantum address of the pool (sqf... or sqs...) made with getnewaddress pq on its node";
+pub const PQ_PAYOUT_FIX: &str = "restart yolo with --payout set to a post-quantum address of the pool (sqf... or sqs...): an address from a Ycash wallet (ycashd getnewaddress pq), or the one a koganyd node mines to (mining.miner_address)";
+/// How an operator fixes an FN-DSA-512 `--payout` the node does not admit (regtest with no Falcon
+/// height).
+pub const SCHEME_PAYOUT_FIX: &str = "restart yolo with --payout set to an SLH-DSA-SHA2-128s address (sqs..., tqs..., rqs...), or give the node a Falcon height (ycashd -pqfalcon=1 or -pqfalconheight=<h>, koganyd activation_heights.pq_falcon_height)";
 
 /// `getblocktemplate.pqcoinbase` / `getcoinbasetemplatefor.pqcoinbase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -69,6 +72,20 @@ impl PqCoinbase {
 /// Whether `spk` is a PQ key-hash script: `0x20 <32 bytes> OP_1|OP_2 OP_CHECKPQSIG`.
 pub fn is_pq_script(spk: &[u8]) -> bool {
     spk.len() == PQ_SCRIPT_LEN && spk[0] == 0x20 && matches!(spk[33], 0x51 | 0x52) && spk[34] == OP_CHECKPQSIG
+}
+
+/// Whether `spk` is an FN-DSA-512 (scheme 2, `OP_2`) PQ key-hash script: the one scheme with an
+/// activation height of its own (the node's Falcon height: 0 on mainnet and testnet, none on
+/// regtest unless ycashd runs `-pqfalcon=1`/`-pqfalconheight` or koganyd sets
+/// `activation_heights.pq_falcon_height`). SLH-DSA (scheme 1) is admitted wherever PQREADY is.
+pub fn is_fn_dsa_script(spk: &[u8]) -> bool {
+    is_pq_script(spk) && spk[33] == 0x52
+}
+
+/// The refusal for an FN-DSA-512 payout address the node does not admit at `height`. No quotes
+/// or backslashes: it is written into a JSON string as is.
+pub fn scheme_inactive_refusal(height: u32) -> String {
+    format!("Invalid address: the network does not admit FN-DSA-512 addresses (sqf, tqf, rqf) at block {}; mine to an SLH-DSA-SHA2-128s address (sqs...; tqs on testnet, rqs on regtest)", height)
 }
 
 /// From step 2: every output with value pays a PQ script and there is no Sapling output (the
@@ -229,6 +246,21 @@ mod tests {
         // a transparent and a Sapling address are not PQ
         assert_eq!(decode_address("tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"), None);
         assert_eq!(decode_address("zregtestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"), None);
+    }
+
+    #[test]
+    fn fn_dsa_scripts_and_the_scheme_refusal() {
+        let mut s = vec![0x20];
+        s.extend_from_slice(&[7; 32]);
+        s.extend_from_slice(&[0x52, OP_CHECKPQSIG]);
+        assert!(is_fn_dsa_script(&s));
+        s[33] = 0x51;
+        assert!(is_pq_script(&s) && !is_fn_dsa_script(&s), "SLH-DSA has no height of its own");
+        assert!(!is_fn_dsa_script(&s[..34]));
+        let why = scheme_inactive_refusal(42);
+        assert!(why.starts_with("Invalid address: ") && why.contains("block 42") && why.contains("sqs"), "{}", why);
+        assert!(!why.contains('"') && !why.contains('\\'), "written into a JSON string as is");
+        assert!(!PQ_PAYOUT_FIX.contains('"') && PQ_PAYOUT_FIX.contains("mining.miner_address"));
     }
 
     #[test]

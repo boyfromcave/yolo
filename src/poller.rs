@@ -84,6 +84,54 @@ fn log_pq_step(state: &State, previous: Option<&BlockTemplate>, t: &BlockTemplat
     }
 }
 
+/// A fixed `--payout` that is an FN-DSA-512 address, on a node not yet seen to admit that scheme
+/// at this height: asks `getcoinbasetemplatefor` for it once per parent (the node refuses a
+/// scheme that is not active with a reason of its own, [`RpcError::is_scheme_inactive`]) and
+/// marks the template so no swap job pays it. Any other answer leaves the template as it is: yolo
+/// does not guess. `last` is the parent asked about last and whether the scheme was refused.
+async fn check_payout_scheme(state: &State, last: &mut Option<(String, bool)>, t: &mut BlockTemplate) {
+    let Some(payout) = state.policy.payout.as_ref().filter(|p| crate::pq::is_fn_dsa_script(&p.script_pubkey)) else { return };
+    if state.falcon_known_active(t.height) {
+        return;
+    }
+    let parent = t.previousblockhash.to_ascii_lowercase();
+    if let Some((_, inactive)) = last.as_ref().filter(|(p, _)| *p == parent) {
+        t.payout_scheme_inactive = *inactive;
+        return;
+    }
+    let (rpc, address, prev) = (state.rpc.clone(), payout.address.clone(), parent.clone());
+    let answer = tokio::task::spawn_blocking(move || crate::rpc::CoinbaseSource::coinbase_for(&rpc, &address, &prev, &[])).await;
+    let was_inactive = last.as_ref().is_some_and(|(_, i)| *i);
+    match answer {
+        Ok(Ok(_)) => {
+            state.saw_falcon(t.height);
+            if was_inactive {
+                info!("--payout {}: the node admits FN-DSA-512 from height {}; jobs are built again", payout.address, t.height);
+            }
+            *last = Some((parent, false));
+        }
+        Ok(Err(e)) if e.is_scheme_inactive() => {
+            if !was_inactive {
+                error!(
+                    "--payout {} is an FN-DSA-512 address and the node does not admit that scheme at height {} ({}): no job is built; {}",
+                    payout.address,
+                    t.height,
+                    e,
+                    crate::pq::SCHEME_PAYOUT_FIX
+                );
+            }
+            t.payout_scheme_inactive = true;
+            *last = Some((parent, true));
+        }
+        Ok(Err(e)) if e.is_template_stale() => debug!("--payout scheme check: {}", e),
+        Ok(Err(e)) => {
+            debug!("--payout scheme check: {} (jobs are built as before)", e);
+            *last = Some((parent, false));
+        }
+        Err(e) => debug!("--payout scheme check task: {}", e),
+    }
+}
+
 /// Applies a freshly fetched template; returns true when miners need new work.
 pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     let key = template.change_key();
@@ -190,11 +238,13 @@ async fn fetch_template(rpc: RpcClient) -> Result<Result<serde_json::Value, RpcE
 
 pub async fn run(state: State) {
     let mut down_logged = false;
+    let mut payout_scheme: Option<(String, bool)> = None;
     loop {
         let fetched = fetch_template(state.rpc.clone()).await;
         match fetched {
             Ok(Ok(v)) => match serde_json::from_value::<BlockTemplate>(v) {
-                Ok(t) => {
+                Ok(mut t) => {
+                    check_payout_scheme(&state, &mut payout_scheme, &mut t).await;
                     // Block pacing: a node that was away may have come back on another chain
                     // (restarted onto mainnet behind the same URL). Ask before any work is built
                     // from its template; on a chain pacing is refused on, the pool stops.

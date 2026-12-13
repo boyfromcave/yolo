@@ -73,6 +73,57 @@ pub fn pq_refusal(only: bool, rule: Option<crate::pq::PqCoinbase>, kind: &Payout
     Some(format!("Invalid address: from {} (PQREADY step 2) this pool pays post-quantum addresses only, not {}; {}", when, kind.name(), crate::pq::PQ_FIX))
 }
 
+/// The grace-period warning for a miner that mines to an address that is not post-quantum: in the
+/// pool's log, once per connection (at `mining.authorize`, or when step 1 begins while it is
+/// connected). Stratum has no warning a miner sees (and `client.show_message` is unknown to some
+/// miners).
+fn grace_warning(index: u64, address: &str, kind: &PayoutKind, rule: crate::pq::PqCoinbase) {
+    warn!(
+        "miner {}: {} is a {} address: accepted during the PQREADY grace period, refused from {} (step 2); the miner should {}",
+        index,
+        shown(address),
+        kind.name(),
+        rule.step2_text(),
+        crate::pq::PQ_FIX
+    );
+}
+
+/// An FN-DSA-512 username on a node not yet seen to admit that scheme at the current height: asks
+/// `getcoinbasetemplatefor` for it once (no transactions named) and returns the refusal when the
+/// node answers that the scheme is not active. Any other answer, or no template or paired source
+/// yet, accepts as before: yolo does not guess.
+async fn scheme_refusal(state: &State, address: &str, kind: &PayoutKind) -> Option<String> {
+    let PayoutKind::Pq(spk) = kind else { return None };
+    if !crate::pq::is_fn_dsa_script(spk) {
+        return None;
+    }
+    let source = state.coinbase.clone()?;
+    let (height, prev) = {
+        let g = state.lock();
+        if g.template_stale() {
+            return None;
+        }
+        let t = g.template.as_ref()?;
+        (t.height, t.previousblockhash.to_ascii_lowercase())
+    };
+    if state.falcon_known_active(height) {
+        return None;
+    }
+    let a = address.to_string();
+    match tokio::task::spawn_blocking(move || source.coinbase_for(&a, &prev, &[])).await {
+        Ok(Ok(_)) => {
+            state.saw_falcon(height);
+            None
+        }
+        Ok(Err(e)) if e.is_scheme_inactive() => Some(crate::pq::scheme_inactive_refusal(height)),
+        Ok(Err(e)) => {
+            debug!("scheme check for {}: {} (accepted)", shown(address), e);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn make_nonce1(client_index: u64) -> String {
     let mut random = [0u8; NONCE1_SIZE - 2];
     if getrandom::fill(&mut random).is_err() {
@@ -244,6 +295,8 @@ struct Client {
     /// `--payout`.
     address: String,
     payout: Option<PayoutKind>,
+    /// Whether the grace-period warning was logged for this connection ([`grace_warning`]).
+    grace_warned: bool,
     /// The pair version this miner's current job was built from (paired miners).
     pair_sent: u64,
     /// The last target sent to a paired miner (its jobs carry their own template's target).
@@ -321,6 +374,7 @@ impl Client {
             worker: String::new(),
             address: String::new(),
             payout: None,
+            grace_warned: false,
             pair_sent: 0,
             sent_target: None,
             pair_parent: None,
@@ -450,10 +504,15 @@ impl Client {
         if let Some(kind) = self.payout.as_ref() {
             // PQREADY step 2 reached while this miner mines to an address that is not
             // post-quantum: it gets no more work, and is told why if it authorizes again.
-            let why = state.lock().template.as_ref().and_then(|t| pq_refusal(t.pq_only(), t.pqcoinbase, kind));
+            let (why, grace) = state.lock().template.as_ref().map(|t| (pq_refusal(t.pq_only(), t.pqcoinbase, kind), t.pqcoinbase.filter(|_| t.pq_grace()))).unwrap_or((None, None));
             if let Some(why) = why {
                 warn!("miner {}: {} disconnected: {}", self.index, shown(&self.address), why);
                 return Action::Disconnect;
+            }
+            // Step 1 began while this miner was connected: the warning a new one gets, once.
+            if let Some(r) = grace.filter(|_| !self.grace_warned && !matches!(kind, PayoutKind::Pq(_))) {
+                grace_warning(self.index, &self.address, kind, r);
+                self.grace_warned = true;
             }
         }
         if self.is_paired() {
@@ -661,17 +720,14 @@ impl Client {
                         }
                         if let Some((_, true, Some(r))) = rule {
                             if !matches!(kind, PayoutKind::Pq(_)) {
-                                // Stratum has no warning a miner sees at authorize (and
-                                // client.show_message is unknown to some miners): the log says it.
-                                warn!(
-                                    "miner {}: {} is a {} address: accepted during the PQREADY grace period, refused from {} (step 2); the miner should {}",
-                                    self.index,
-                                    shown(&address),
-                                    kind.name(),
-                                    r.step2_text(),
-                                    crate::pq::PQ_FIX
-                                );
+                                grace_warning(self.index, &address, &kind, r);
+                                self.grace_warned = true;
                             }
+                        }
+                        if let Some(why) = scheme_refusal(state, &address, &kind).await {
+                            out.push_str(&msg_auth_failed(&id, &why));
+                            warn!("miner {}: {} refused: {}", self.index, shown(&address), why);
+                            return Action::Disconnect;
                         }
                         if kind.is_paired() && (state.coinbase.is_none() || !state.pairs.available()) {
                             let why = format!("Invalid address: this pool cannot pay {} addresses now (its node does not serve getcoinbasetemplatefor)", kind.name());

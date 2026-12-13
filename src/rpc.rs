@@ -325,6 +325,15 @@ impl RpcError {
     pub fn is_template_stale(&self) -> bool {
         matches!(self, RpcError::Node { code: -1, message } if message.starts_with("template-stale"))
     }
+
+    /// `getcoinbasetemplatefor`'s refusal of a post-quantum address whose signature scheme the
+    /// network does not admit at the height (ycashd and koganyd alike: "Address type cannot
+    /// receive a coinbase at height N: pq (the address's signature scheme is not active at that
+    /// height)"). From PQREADY step 1 consensus refuses such a coinbase output
+    /// (`bad-cb-pq-scheme-inactive`).
+    pub fn is_scheme_inactive(&self) -> bool {
+        matches!(self, RpcError::Node { message, .. } if message.contains("signature scheme is not active"))
+    }
 }
 
 fn parse_response(status: u16, text: &str) -> Result<Value, RpcError> {
@@ -405,6 +414,15 @@ mod tests {
         let other = parse_response(500, r#"{"result":null,"error":{"code":-1,"message":"coinbase-does-not-fit: block size 2000100 exceeds 2000000"}}"#).unwrap_err();
         assert!(!other.is_template_stale());
         assert_eq!(other.code(), Some(-1));
+        // PQREADY: the scheme refusal, not the refusal of every PQ address before PQREADY
+        let scheme = parse_response(
+            500,
+            r#"{"result":null,"error":{"code":-5,"message":"Address type cannot receive a coinbase at height 7: pq (the address's signature scheme is not active at that height)"}}"#,
+        )
+        .unwrap_err();
+        assert!(scheme.is_scheme_inactive() && !scheme.is_template_stale());
+        let before = parse_response(500, r#"{"result":null,"error":{"code":-5,"message":"Address type cannot receive a coinbase at height 7: pq"}}"#).unwrap_err();
+        assert!(!before.is_scheme_inactive() && !other.is_scheme_inactive());
         assert!(matches!(parse_response(200, "<html>"), Err(RpcError::Protocol(_))));
     }
 }

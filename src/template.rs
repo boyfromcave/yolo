@@ -129,6 +129,11 @@ pub struct BlockTemplate {
     /// transactions it leaves out (its `coinbasetxn` is still the node's, for all of them).
     #[serde(skip)]
     pub left_out: usize,
+    /// Set by the poller when the node has refused the fixed `--payout` (an FN-DSA-512 address)
+    /// for this template's parent because its signature scheme is not admitted at the height
+    /// ([`crate::rpc::RpcError::is_scheme_inactive`]): no swap job is built from it.
+    #[serde(skip)]
+    pub payout_scheme_inactive: bool,
 }
 
 /// What must change for miners to receive new work.

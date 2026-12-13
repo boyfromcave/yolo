@@ -170,7 +170,7 @@ repository; this is what yolo does about it.
 | Step | From | The node's rule | yolo |
 |---|---|---|---|
 | 0 | until step 1 | as before | as before |
-| 1, the grace period | `step1height` | a mature coinbase paid to a PQ address can be spent without shielding; legacy coinbases stay valid | accepts every kind of payout address; logs a warning for each miner that authorizes with a transparent or Sapling address, naming the step 2 height |
+| 1, the grace period | `step1height` | a mature coinbase paid to a PQ address can be spent without shielding; legacy coinbases stay valid | accepts every kind of payout address; logs a warning, naming the step 2 height, for each miner that authorizes with a transparent or Sapling address, and once for each such miner already connected when step 1 begins |
 | 2 | `step2height` | every coinbase output with value must pay a PQ address; a Sapling output, a transparent output and the development-fund output are refused | refuses every username that is not a PQ address at `mining.authorize`, disconnects such a miner that authorized earlier, asks `getcoinbasetemplatefor` for PQ addresses only, and builds no job whose coinbase has an output with value that is not PQ |
 
 yolo reads the rule from the template: `getblocktemplate` returns
@@ -188,25 +188,42 @@ Invalid address: from block <step2height> (PQREADY step 2) this pool pays post-q
 
 **Configuration.**
 
-- **Miners** use a PQ address as the stratum username: `sqf…` (FN-DSA-512, `getnewaddress pq`) or
+- **Miners** use a PQ address as the stratum username **once PQREADY is active on the network**.
+  Before that the node refuses a coinbase to a PQ address (`getcoinbasetemplatefor` answers
+  "Address type cannot receive a coinbase at height N: pq"), so such a username is authorized but
+  gets no work, and only the pool's log says why: on mainnet today that is every PQ username. From
+  PQREADY: `sqf…` (FN-DSA-512, `getnewaddress pq`) or
   `sqs…` (SLH-DSA-SHA2-128s, `getnewaddress pqslh`) on mainnet, `tqf…`/`tqs…` on testnet,
   `rqf…`/`rqs…` on regtest, 53 characters, optionally with a worker label (`<address>.<label>`).
   yolo validates it with the node's `validateaddress`, which returns the 35-byte script
   (`0x20 <key hash> OP_1|OP_2 OP_CHECKPQSIG`) and `pqscheme`; an answer whose script is not that
   shape, or whose scheme is not the script's, is refused. The older PQ form without a scheme
   letter, and Yellowback addresses (`yb…`), are not payout addresses. PQ usernames are paid by
-  paired jobs (above), as they were before PQREADY.
+  paired jobs (above).
+- **Signature schemes.** SLH-DSA-SHA2-128s (`…qs…`) is admitted wherever PQREADY is.
+  FN-DSA-512 (`…qf…`) is admitted from the node's Falcon height: 0 on mainnet and testnet, none on
+  regtest unless ycashd runs `-pqfalcon=1` (or `-pqfalconheight=<h>`) or koganyd sets
+  `activation_heights.pq_falcon_height`. yolo learns it from the node: for an FN-DSA-512 username
+  it asks `getcoinbasetemplatefor` once at `mining.authorize` (until the node has paid such an
+  address at that height or below), and refuses the username with the fix (`Invalid address: the
+  network does not admit FN-DSA-512 addresses …`) when the node answers that the scheme is not
+  active. A fixed FN-DSA-512 `--payout` is asked about once per block: while the node refuses the
+  scheme, no job is built and the log names the fix. Any other answer is taken as before.
 - **`--payout`** (the pool's own address, every block) must be a PQ address of the pool from
   step 2: with a transparent one, yolo logs the fix (`restart yolo with --payout set to a
   post-quantum address …`) when step 1 begins and as an error at step 2, and from step 2 hands out
-  no job until it is restarted with a PQ address.
-- **The node's `mineraddress=`** must be a PQ address once the next block is at step 2 (the node
-  refuses to start, or to build a template, with a transparent one). Set it once PQREADY is
-  active, best at step 1. A pool that pays miners from its wallet later spends the PQ coinbase with
+  no job until it is restarted with a PQ address. That address comes from a Ycash wallet (ycashd
+  `getnewaddress pq`, or yewd beside a koganyd); a koganyd node has no wallet, so its operator uses
+  the PQ address the node mines to (`mining.miner_address` in `koganyd.toml`) or one from a Ycash
+  wallet.
+- **The node's `mineraddress=`** (koganyd: `mining.miner_address`) must be a PQ address once the
+  next block is at step 2 (the node refuses to start, or to build a template, with a transparent
+  one). Set it once PQREADY is active, best at step 1. A pool that pays miners from its wallet later spends the PQ coinbase with
   `z_sendmany "<pool PQ address>" […]` (the node's guide, "Paying out from the pool wallet").
 
-**Timeline.** When PQREADY is active: upgrade the node and create the pool's PQ address. During the
-grace period: switch `--payout` and `mineraddress=` to PQ addresses, watch the log for miners
+**Timeline.** Upgrade the node to the PQREADY release **before PQREADY's height** (a node without
+it leaves the chain there). Once PQREADY is active: create the pool's PQ address. During the grace
+period: switch `--payout` and `mineraddress=` to PQ addresses, watch the log for miners
 still on legacy addresses and tell them the step 2 height. From step 2: only PQ miners mine.
 
 `client.show_message` is not sent: some miners treat an unknown stratum method as an error, so the

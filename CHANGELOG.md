@@ -17,6 +17,16 @@
   step 2, a transparent miner mines before step 1 and in the grace period and is refused at step 2
   with a Sapling one, an SLH-DSA miner and a post-quantum `--payout` mine at step 2, and a
   transparent `--payout` gets no job.
+- Signature schemes: an FN-DSA-512 username is checked once with `getcoinbasetemplatefor` at
+  `mining.authorize` (until the node has paid such an address) and refused with the fix when the
+  node answers that the scheme is not active at the height (regtest with no Falcon height); a fixed
+  FN-DSA-512 `--payout` is checked once per block and gets no job while the node refuses it. Any
+  other answer is taken as before.
+- When step 1 begins, each already-connected miner on a transparent or Sapling address is logged
+  once with the warning a new one gets at `mining.authorize`.
+- The `--payout` fix text names koganyd's `mining.miner_address`; the README says PQ usernames get
+  work only once PQREADY is active, and that the node is upgraded before PQREADY's height. The
+  gitleaks allowlist covers `tests/vectors/pq_address_vectors.json` only.
 
 ## Unreleased — beta4
 

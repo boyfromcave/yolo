@@ -726,6 +726,9 @@ fn finish(state: &State, address: &str, kind: &PayoutKind, (t, read_at): (&Arc<B
     match checked {
         Ok(c) => {
             e.failed = None;
+            if matches!(kind, PayoutKind::Pq(spk) if crate::pq::is_fn_dsa_script(spk)) {
+                state.saw_falcon(t.height);
+            }
             if tip.as_deref() != Some(r.previousblockhash.as_str()) {
                 debug!("coinbase for {} at height {} arrived after the tip moved; dropped", crate::stratum::shown(address), t.height);
                 return;

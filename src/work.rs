@@ -141,6 +141,12 @@ pub fn build_coinbase(t: &BlockTemplate, policy: &Policy, p: &BuildParams) -> Re
     if let Some(income) = cb.vout.iter_mut().skip(1).find(|o| o.script_pubkey == node_script) {
         income.script_pubkey = spk.to_vec();
     }
+    if let Some(fixed) = policy.payout.as_ref().filter(|_| t.payout_scheme_inactive) {
+        // The node refused this --payout's signature scheme at this height (an FN-DSA-512
+        // address on a network with no Falcon height yet): from PQREADY step 1 the block would be
+        // refused (bad-cb-pq-scheme-inactive), and before it the reward could not be spent.
+        return Err(format!("--payout {} is an FN-DSA-512 address and the node does not admit that scheme at height {}; no job is built: {}", fixed.address, t.height, crate::pq::SCHEME_PAYOUT_FIX));
+    }
     if t.pq_only() {
         // PQREADY step 2: never a job whose coinbase the node would refuse. A fixed --payout
         // that is not post-quantum is the operator's to fix; a username was refused at
