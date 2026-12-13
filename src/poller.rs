@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, error, info, warn};
 
-use crate::rpc::{RpcClient, RpcError};
+use crate::rpc::{RpcClient, RpcError, SchemeVerdict};
 use crate::state::State;
 use crate::template::BlockTemplate;
 use crate::work::{build_work, BuildParams};
@@ -47,6 +47,115 @@ fn see_tip(g: &mut crate::state::Inner) {
     }
 }
 
+/// Logs the PQREADY coinbase step when it changes (and on the first template): the step, the two
+/// heights, and what a fixed `--payout` that is not post-quantum means for the operator.
+fn log_pq_step(state: &State, previous: Option<&BlockTemplate>, t: &BlockTemplate) {
+    let step = |t: &BlockTemplate| {
+        t.pqcoinbase.map(|_| {
+            if t.pq_only() {
+                2
+            } else if t.pq_grace() {
+                1
+            } else {
+                0
+            }
+        })
+    };
+    let now = step(t);
+    if previous.map(step) == Some(now) {
+        return;
+    }
+    let Some(r) = t.pqcoinbase else { return };
+    let fixed_legacy = state.policy.payout.as_ref().filter(|p| !crate::pq::is_pq_script(&p.script_pubkey));
+    match now {
+        Some(2) => {
+            info!("PQREADY step 2 at height {}: every coinbase output must pay a post-quantum address; miners with other payout addresses are refused", t.height);
+            if let Some(p) = fixed_legacy {
+                error!("--payout {} is not a post-quantum address: no job is built from step 2; {}", p.address, crate::pq::PQ_PAYOUT_FIX);
+            }
+        }
+        Some(1) => {
+            info!("PQREADY step 1 (grace period) at height {}: post-quantum and legacy payout addresses are accepted until {} (step 2)", t.height, r.step2_text());
+            if let Some(p) = fixed_legacy {
+                warn!("--payout {} is not a post-quantum address: it stops working at {} (step 2); {}", p.address, r.step2_text(), crate::pq::PQ_PAYOUT_FIX);
+            }
+        }
+        _ => info!("PQREADY coinbase rule: step 0 at height {} (step 1 from {}, step 2 from {})", t.height, r.step1height, r.step2height),
+    }
+}
+
+/// The poller's last settled answer on a fixed FN-DSA-512 `--payout`'s scheme.
+struct PayoutScheme {
+    parent: String,
+    inactive: bool,
+    at: Instant,
+}
+
+/// A fixed `--payout` that is an FN-DSA-512 address, on a node not yet seen to admit that scheme
+/// at this height: asks `getcoinbasetemplatefor` for it once per parent (and again after
+/// `Limits::scheme_recheck` on the same parent: a node restarted with a Falcon height is noticed
+/// without a new block) and marks the template so no swap job pays it when the node refuses the
+/// scheme ([`RpcError::is_scheme_inactive`]). Asked only when the template carries `pqcoinbase`:
+/// without a step 1 height consensus never refuses a coinbase over its scheme. Another settled
+/// answer (PQREADY not active, no such call) leaves the template as it is: yolo does not guess. A
+/// transient one (a timeout, downloading blocks, `yellowback-unhealthy`, `template-stale`) settles
+/// nothing: the previous parent's verdict stands (the Falcon height is fixed per network) and the
+/// node is asked again at the next poll (review L-1). The call runs on a thread of its own, as
+/// `getblocktemplate` does (audit H-3, review L-4).
+async fn check_payout_scheme(state: &State, last: &mut Option<PayoutScheme>, t: &mut BlockTemplate) {
+    let Some(payout) = state.policy.payout.as_ref().filter(|p| crate::pq::is_fn_dsa_script(&p.script_pubkey)) else { return };
+    if t.pqcoinbase.is_none() || state.falcon_known_active(t.height) {
+        return;
+    }
+    let parent = t.previousblockhash.to_ascii_lowercase();
+    if let Some(l) = last.as_ref().filter(|l| l.parent == parent && l.at.elapsed() < state.limits.scheme_recheck) {
+        t.payout_scheme_inactive = l.inactive;
+        return;
+    }
+    let was_inactive = last.as_ref().is_some_and(|l| l.inactive);
+    let (rpc, address, prev) = (state.rpc.clone(), payout.address.clone(), parent.clone());
+    let answer = on_own_thread("yolo-scheme", move || crate::rpc::CoinbaseSource::coinbase_for(&rpc, &address, &prev, &[])).await;
+    let inactive = match answer {
+        Ok(Ok(_)) => {
+            state.saw_falcon(t.height);
+            if was_inactive {
+                info!("--payout {}: the node admits FN-DSA-512 at height {}; jobs are built again", payout.address, t.height);
+            }
+            false
+        }
+        Ok(Err(e)) => match e.scheme_verdict() {
+            Some(SchemeVerdict::Inactive) => {
+                if !was_inactive {
+                    error!(
+                        "--payout {} is an FN-DSA-512 address and the node does not admit that scheme at height {} ({}): no job is built; {}",
+                        payout.address,
+                        t.height,
+                        e,
+                        crate::pq::SCHEME_PAYOUT_FIX
+                    );
+                }
+                true
+            }
+            Some(_) => {
+                debug!("--payout scheme check: {} (jobs are built as before)", e);
+                false
+            }
+            None => {
+                debug!("--payout scheme check: {} (the last verdict stands; asked again at the next poll)", e);
+                t.payout_scheme_inactive = was_inactive;
+                return;
+            }
+        },
+        Err(e) => {
+            debug!("--payout scheme check: {} (the last verdict stands)", e);
+            t.payout_scheme_inactive = was_inactive;
+            return;
+        }
+    };
+    t.payout_scheme_inactive = inactive;
+    *last = Some(PayoutScheme { parent, inactive, at: Instant::now() });
+}
+
 /// Applies a freshly fetched template; returns true when miners need new work.
 pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     let key = template.change_key();
@@ -59,11 +168,18 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     }
     let was_down = !g.node_up;
     g.node_up = true;
+    if was_down {
+        // it may be back with another Falcon height, or on another network (review L-2, L-3)
+        state.forget_scheme_answers();
+    }
+    // the fixed --payout's scheme verdict changed on the same tip: new work either way
+    let scheme_flip = g.template.as_ref().is_some_and(|p| p.payout_scheme_inactive != template.payout_scheme_inactive);
+    log_pq_step(state, g.template.as_deref(), &template);
     // Only the transaction set changed, and recently new work went out: keep the jobs for now
     // (the key keeps its old txset, so a later poll sends the work).
     let txset_only = g.key.height == key.height && g.key.flags == key.flags && g.key.target == key.target && g.key.light_client_root == key.light_client_root;
     let recent = g.key_at.is_some_and(|at| at.elapsed() < crate::template::TXSET_REFRESH);
-    if g.template.is_some() && !was_down && (g.key == key || (txset_only && recent)) {
+    if g.template.is_some() && !was_down && !scheme_flip && (g.key == key || (txset_only && recent)) {
         g.template = Some(std::sync::Arc::new(template));
         g.template_at = Some(Instant::now());
         g.forget_passed_parent();
@@ -72,6 +188,8 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     }
     let reason = if was_down {
         "node back"
+    } else if scheme_flip {
+        "--payout scheme verdict changed"
     } else if g.key.height != key.height {
         "new height"
     } else if g.key.flags != key.flags {
@@ -94,7 +212,14 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
     // Log the tag on every template change by building a probe job under the policy (a
     // placeholder payout script stands in for the username when there is no `--payout`).
     let t = g.template.clone().unwrap();
-    let probe = BuildParams { job_id: "probe".into(), miner_script_pubkey: Some(&[0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac]), now: job_time(&t) };
+    // From PQREADY step 2 the placeholder is a post-quantum script, as every username then is.
+    const P2PKH_PLACEHOLDER: [u8; 25] = [0x76, 0xa9, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0xac];
+    let mut pq_placeholder = [0u8; crate::pq::PQ_SCRIPT_LEN];
+    pq_placeholder[0] = 0x20;
+    pq_placeholder[33] = 0x52;
+    pq_placeholder[34] = crate::pq::OP_CHECKPQSIG;
+    let placeholder: &[u8] = if t.pq_only() { &pq_placeholder } else { &P2PKH_PLACEHOLDER };
+    let probe = BuildParams { job_id: "probe".into(), miner_script_pubkey: Some(placeholder), now: job_time(&t) };
     match build_work(&t, &state.policy, state.equihash, &probe) {
         Ok(w) => {
             g.last_tag_kind = w.tag_kind();
@@ -133,23 +258,30 @@ pub fn apply_template(state: &State, mut template: BlockTemplate) -> bool {
 /// refresh every other miner waits on (audit H-3). One short-lived thread per poll is cheap
 /// next to the RPC round trip.
 async fn fetch_template(rpc: RpcClient) -> Result<Result<serde_json::Value, RpcError>, String> {
+    on_own_thread("yolo-gbt", move || rpc.getblocktemplate()).await
+}
+
+/// Runs `f` on a short-lived thread named `name` and awaits its result.
+async fn on_own_thread<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("yolo-gbt".into())
+        .name(name.into())
         .spawn(move || {
-            let _ = tx.send(rpc.getblocktemplate());
+            let _ = tx.send(f());
         })
-        .map_err(|e| format!("cannot spawn the template thread: {}", e))?;
-    rx.await.map_err(|_| "template thread died".to_string())
+        .map_err(|e| format!("cannot spawn the {} thread: {}", name, e))?;
+    rx.await.map_err(|_| format!("{} thread died", name))
 }
 
 pub async fn run(state: State) {
     let mut down_logged = false;
+    let mut payout_scheme: Option<PayoutScheme> = None;
     loop {
         let fetched = fetch_template(state.rpc.clone()).await;
         match fetched {
             Ok(Ok(v)) => match serde_json::from_value::<BlockTemplate>(v) {
-                Ok(t) => {
+                Ok(mut t) => {
+                    check_payout_scheme(&state, &mut payout_scheme, &mut t).await;
                     // Block pacing: a node that was away may have come back on another chain
                     // (restarted onto mainnet behind the same URL). Ask before any work is built
                     // from its template; on a chain pacing is refused on, the pool stops.
@@ -195,6 +327,8 @@ pub async fn run(state: State) {
             },
             Ok(Err(e)) => {
                 state.lock().node_up = false;
+                // asked again once it is back (review L-2)
+                payout_scheme = None;
                 if !down_logged {
                     warn!("node is down ({}), retrying every 5 seconds", e);
                     down_logged = true;

@@ -13,6 +13,7 @@ pub mod equihash;
 pub mod pace;
 pub mod pairs;
 pub mod poller;
+pub mod pq;
 pub mod rpc;
 pub mod state;
 pub mod status;

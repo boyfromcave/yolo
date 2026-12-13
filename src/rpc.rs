@@ -325,6 +325,42 @@ impl RpcError {
     pub fn is_template_stale(&self) -> bool {
         matches!(self, RpcError::Node { code: -1, message } if message.starts_with("template-stale"))
     }
+
+    /// `getcoinbasetemplatefor`'s refusal of a post-quantum address whose signature scheme the
+    /// network does not admit at the height (ycashd and koganyd alike: "Address type cannot
+    /// receive a coinbase at height N: pq (the address's signature scheme is not active at that
+    /// height)"). From PQREADY step 1 consensus refuses such a coinbase output
+    /// (`bad-cb-pq-scheme-inactive`).
+    pub fn is_scheme_inactive(&self) -> bool {
+        matches!(self, RpcError::Node { message, .. } if message.contains("signature scheme is not active"))
+    }
+
+    /// What this refusal of `getcoinbasetemplatefor` for an FN-DSA-512 address settles: the
+    /// scheme refusal, or another settled answer (the node refuses every post-quantum address at
+    /// the height, PQREADY not active yet: "Address type cannot receive a coinbase at height N:
+    /// pq", the same text on ycashd and koganyd; or the node does not serve the call). None for a
+    /// transient one (a timeout, "Ycash is downloading blocks", `yellowback-unhealthy`,
+    /// `template-stale`, a reset connection): it settles nothing and is never remembered.
+    pub fn scheme_verdict(&self) -> Option<SchemeVerdict> {
+        if self.is_scheme_inactive() {
+            return Some(SchemeVerdict::Inactive);
+        }
+        let settled = self.code() == Some(RPC_METHOD_NOT_FOUND) || matches!(self, RpcError::Node { message, .. } if message.starts_with("Address type cannot receive a coinbase"));
+        settled.then_some(SchemeVerdict::Other)
+    }
+}
+
+/// What a `getcoinbasetemplatefor` answer for an FN-DSA-512 payout address says about its
+/// signature scheme at the height asked ([`RpcError::scheme_verdict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemeVerdict {
+    /// The node built a coinbase paying it: the scheme is admitted.
+    Active,
+    /// The node refused the scheme ([`RpcError::is_scheme_inactive`]).
+    Inactive,
+    /// A settled answer that says nothing about the scheme (PQREADY not active, or no such
+    /// call): yolo does not guess and goes on as before.
+    Other,
 }
 
 fn parse_response(status: u16, text: &str) -> Result<Value, RpcError> {
@@ -405,6 +441,27 @@ mod tests {
         let other = parse_response(500, r#"{"result":null,"error":{"code":-1,"message":"coinbase-does-not-fit: block size 2000100 exceeds 2000000"}}"#).unwrap_err();
         assert!(!other.is_template_stale());
         assert_eq!(other.code(), Some(-1));
+        // PQREADY: the scheme refusal, not the refusal of every PQ address before PQREADY
+        let scheme = parse_response(
+            500,
+            r#"{"result":null,"error":{"code":-5,"message":"Address type cannot receive a coinbase at height 7: pq (the address's signature scheme is not active at that height)"}}"#,
+        )
+        .unwrap_err();
+        assert!(scheme.is_scheme_inactive() && !scheme.is_template_stale());
+        let before = parse_response(500, r#"{"result":null,"error":{"code":-5,"message":"Address type cannot receive a coinbase at height 7: pq"}}"#).unwrap_err();
+        assert!(!before.is_scheme_inactive() && !other.is_scheme_inactive());
+        assert_eq!(scheme.scheme_verdict(), Some(SchemeVerdict::Inactive));
+        assert_eq!(before.scheme_verdict(), Some(SchemeVerdict::Other), "the pre-PQREADY answer is settled");
+        let no_call = parse_response(500, r#"{"result":null,"error":{"code":-32601,"message":"Method not found"}}"#).unwrap_err();
+        assert_eq!(no_call.scheme_verdict(), Some(SchemeVerdict::Other));
+        for transient in [
+            r#"{"result":null,"error":{"code":-10,"message":"Ycash is downloading blocks..."}}"#,
+            r#"{"result":null,"error":{"code":-26,"message":"yellowback-unhealthy: x; restart with -reindex-yellowback"}}"#,
+            r#"{"result":null,"error":{"code":-1,"message":"template-stale: previousblockhash is not the tip"}}"#,
+        ] {
+            assert_eq!(parse_response(500, transient).unwrap_err().scheme_verdict(), None, "{}", transient);
+        }
+        assert_eq!(RpcError::Transport("timed out".into()).scheme_verdict(), None);
         assert!(matches!(parse_response(200, "<html>"), Err(RpcError::Protocol(_))));
     }
 }

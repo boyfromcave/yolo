@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 
 use crate::equihash::Equihash;
 use crate::pairs::{Pairs, PayoutKind};
-use crate::rpc::{CoinbaseSource, RpcClient};
+use crate::rpc::{CoinbaseSource, RpcClient, SchemeVerdict};
 use crate::template::{BlockTemplate, ChangeKey};
 use crate::work::Policy;
 
@@ -62,6 +63,11 @@ pub struct Limits {
     /// `--min-block-interval`: a block is submitted no sooner than this after its job's time was
     /// read from the node (`crate::pace`). Zero: off, every block goes to the node at once.
     pub min_block_interval: Duration,
+    /// How long the node's answer on an FN-DSA-512 payout's scheme (`getcoinbasetemplatefor`,
+    /// at `mining.authorize` and for a fixed `--payout`) is reused on one parent before it is
+    /// asked again: a node restarted with a Falcon height on the same tip is noticed without a
+    /// new block.
+    pub scheme_recheck: Duration,
 }
 
 impl Default for Limits {
@@ -82,6 +88,7 @@ impl Default for Limits {
             coinbase_probe_every: Duration::from_secs(60),
             keepalive: crate::stratum::MINER_TIMEOUT,
             min_block_interval: Duration::ZERO,
+            scheme_recheck: Duration::from_secs(60),
         }
     }
 }
@@ -90,6 +97,11 @@ impl Default for Limits {
 type AddressAnswer = Option<PayoutKind>;
 const ADDRESS_CACHE_MAX: usize = 4096;
 const AUTH_RATE_MAX_IPS: usize = 4096;
+/// Scheme answers kept at `mining.authorize` ([`Shared::scheme_answer`]); only the current
+/// parent's are kept, so this bounds the distinct FN-DSA-512 usernames of one block.
+const SCHEME_CACHE_MAX: usize = 4096;
+/// The same "cannot build work" reason is logged at most this often ([`Shared::log_build_failure`]).
+const BUILD_FAILURE_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// An authorized connection, as `/status` lists it.
 #[derive(Debug, Clone)]
@@ -195,6 +207,15 @@ pub struct Shared {
     authorize_rate: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     address_cache: Mutex<HashMap<String, (Instant, AddressAnswer)>>,
     miner_list: Mutex<HashMap<u64, MinerInfo>>,
+    /// The lowest height at which the node has been seen to admit an FN-DSA-512 payout (a
+    /// `getcoinbasetemplatefor` answer for one), -1 before that. The Falcon height is fixed per
+    /// network, so the scheme is admitted at every height from there.
+    falcon_seen_at: AtomicI64,
+    /// The node's answer on an FN-DSA-512 username's scheme per (parent, address), with when it
+    /// was given ([`Shared::scheme_answer`]).
+    scheme_cache: Mutex<HashMap<(String, String), (Instant, SchemeVerdict)>>,
+    /// The last "cannot build work" reason logged and when ([`Shared::log_build_failure`]).
+    build_failure_logged: Mutex<Option<(String, Instant)>>,
 }
 
 pub type State = Arc<Shared>;
@@ -238,6 +259,9 @@ impl Shared {
             connection_permits: Arc::new(Semaphore::new(limits.max_connections)),
             submit_permits: Semaphore::new(limits.submits_in_flight),
             limits,
+            falcon_seen_at: AtomicI64::new(-1),
+            scheme_cache: Mutex::new(HashMap::new()),
+            build_failure_logged: Mutex::new(None),
             per_ip: Mutex::new(HashMap::new()),
             authorize_rate: Mutex::new(HashMap::new()),
             address_cache: Mutex::new(HashMap::new()),
@@ -310,6 +334,55 @@ impl Shared {
         if let Some(e) = m.get_mut(&ip) {
             e.1 = e.1.saturating_sub(1);
         }
+    }
+
+    /// Whether the node is known to admit FN-DSA-512 payouts at `height` ([`Shared::saw_falcon`]).
+    pub fn falcon_known_active(&self, height: u32) -> bool {
+        let at = self.falcon_seen_at.load(Ordering::Relaxed);
+        at >= 0 && i64::from(height) >= at
+    }
+
+    /// The node has paid an FN-DSA-512 address at `height`.
+    pub fn saw_falcon(&self, height: u32) {
+        let h = i64::from(height);
+        let _ = self.falcon_seen_at.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| (at < 0 || h < at).then_some(h));
+    }
+
+    /// The node went away and came back (it may have been restarted with another Falcon height,
+    /// or onto another network behind the same URL): every answer on a signature scheme is
+    /// forgotten and asked again (review L-2, L-3).
+    pub fn forget_scheme_answers(&self) {
+        self.falcon_seen_at.store(-1, Ordering::Relaxed);
+        self.scheme_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// The node's remembered answer on `address`'s scheme for `parent`, if given within
+    /// `Limits::scheme_recheck`.
+    pub fn scheme_answer(&self, parent: &str, address: &str) -> Option<SchemeVerdict> {
+        let m = self.scheme_cache.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(&(parent.to_string(), address.to_string())).filter(|(at, _)| at.elapsed() < self.limits.scheme_recheck).map(|(_, v)| *v)
+    }
+
+    /// Remembers a settled answer on `address`'s scheme for `parent`; answers for other parents
+    /// are dropped (the next block asks again).
+    pub fn remember_scheme_answer(&self, parent: &str, address: &str, verdict: SchemeVerdict) {
+        let mut m = self.scheme_cache.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|(p, _), _| p == parent);
+        if m.len() >= SCHEME_CACHE_MAX {
+            return;
+        }
+        m.insert((parent.to_string(), address.to_string()), (Instant::now(), verdict));
+    }
+
+    /// Whether a "cannot build work" reason is to be logged now: the same one at most once a
+    /// minute (every miner's every pump meets it).
+    pub fn log_build_failure(&self, why: &str) -> bool {
+        let mut last = self.build_failure_logged.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_some_and(|(w, at)| w == why && at.elapsed() < BUILD_FAILURE_LOG_EVERY) {
+            return false;
+        }
+        *last = Some((why.to_string(), Instant::now()));
+        true
     }
 
     /// A cached `validateaddress` answer for `address`, if still fresh.
@@ -401,6 +474,9 @@ impl Shared {
             "shareRatio": self.limits.share_ratio,
             "uptimeSeconds": self.started.elapsed().as_secs(),
             "minBlockInterval": g.pacer.interval().as_secs(),
+            // PQREADY: the node's rule at the template's height (null where the network has none)
+            // and whether that template pays post-quantum outputs only.
+            "pqcoinbase": g.template.as_ref().and_then(|t| t.pqcoinbase.map(|r| serde_json::json!({ "step": r.step, "step1height": r.step1height, "step2height": r.step2height, "pqOnly": t.pq_only() }))),
         });
         if g.pacer.enabled() {
             // Only with --min-block-interval: without it the document is the one it always was,

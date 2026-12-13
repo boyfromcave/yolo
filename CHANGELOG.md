@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — PQREADY (ycashd 6.25.0-beta6)
+
+- The PQREADY two-step coinbase rule (`pqcoinbase` in `getblocktemplate`, rpcversion 14; yolo does
+  not read `rpcversion`). Step 1, the grace period: every kind of payout address is accepted, and a
+  transparent or Sapling username is logged with the step 2 height. Step 2 (`step == 2`, or
+  `height >= step2height >= 0`): a username that is not post-quantum is refused at
+  `mining.authorize` with the fix in the message, a miner that authorized earlier with one is
+  disconnected, the pair book asks `getcoinbasetemplatefor` for post-quantum addresses only, and no
+  job is built whose coinbase has an output with value that is not a post-quantum key-hash script
+  (a transparent `--payout` included: the log names the fix). `/status` gains `pqcoinbase`.
+- A post-quantum `validateaddress` answer is taken only with the 35-byte key-hash script and a
+  `pqscheme` matching the script's opcode. `src/pq.rs` decodes `sqf`/`sqs`/`tqf`/`tqs`/`rqf`/`rqs`
+  addresses for the tests, checked against the node's `pq_address_vectors.json`.
+- `tests/regtest_pq.rs`: against a PQREADY ycashd, a post-quantum miner mines across step 1 and
+  step 2, a transparent miner mines before step 1 and in the grace period and is refused at step 2
+  with a Sapling one, an SLH-DSA miner and a post-quantum `--payout` mine at step 2, and a
+  transparent `--payout` gets no job.
+- Signature schemes: an FN-DSA-512 username is checked once with `getcoinbasetemplatefor` at
+  `mining.authorize` (until the node has paid such an address) and refused with the fix when the
+  node answers that the scheme is not active at the height (regtest with no Falcon height); a fixed
+  FN-DSA-512 `--payout` is checked once per block and gets no job while the node refuses it. Any
+  other settled answer is taken as before. Asked only when the template carries `pqcoinbase`; a
+  settled answer (the refusal and the pre-PQREADY answer included) is reused per block and address
+  for up to `scheme_recheck` (60 s), an authorize that asked the node is not refunded, transient
+  errors are not remembered, and the answers are forgotten when the node goes down and comes back.
+  The `--payout` check runs on a thread of its own, as `getblocktemplate` does.
+- When step 1 begins, each already-connected miner on a transparent or Sapling address is logged
+  once with the warning a new one gets at `mining.authorize`.
+- The `--payout` fix text names koganyd's `mining.miner_address`; the README says PQ usernames get
+  work only once PQREADY is active, and that the node is upgraded before PQREADY's height. The
+  gitleaks allowlist covers `tests/vectors/pq_address_vectors.json` only.
+
 ## Unreleased — beta4
 
 - Yugen K-1 (ycash6 WP-2, spec rule CB-3): the node's coinbase carries the miner's Yugen fee

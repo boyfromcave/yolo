@@ -121,10 +121,19 @@ pub struct BlockTemplate {
     /// The block's signature-operation limit (`MAX_BLOCK_SIGOPS`); the coinbase counts toward it.
     #[serde(default)]
     pub sigoplimit: Option<u64>,
+    /// PQREADY (ycashd 6.25.0): the post-quantum coinbase rule at the template's height. Absent
+    /// on a network with no step 1 height: the old rule ([`crate::pq`]).
+    #[serde(default)]
+    pub pqcoinbase: Option<crate::pq::PqCoinbase>,
     /// Set on a template derived by [`BlockTemplate::without_yugen`]: how many of the node's
     /// transactions it leaves out (its `coinbasetxn` is still the node's, for all of them).
     #[serde(skip)]
     pub left_out: usize,
+    /// Set by the poller when the node has refused the fixed `--payout` (an FN-DSA-512 address)
+    /// for this template's parent because its signature scheme is not admitted at the height
+    /// ([`crate::rpc::RpcError::is_scheme_inactive`]): no swap job is built from it.
+    #[serde(skip)]
+    pub payout_scheme_inactive: bool,
 }
 
 /// What must change for miners to receive new work.
@@ -265,6 +274,16 @@ impl BlockTemplate {
         t.transactions = kept;
         t.left_out = self.left_out + n;
         Some(t)
+    }
+
+    /// Whether this template's coinbase must pay post-quantum outputs only (PQREADY step 2).
+    pub fn pq_only(&self) -> bool {
+        self.pqcoinbase.is_some_and(|r| r.pq_only(self.height))
+    }
+
+    /// Whether this template is in PQREADY's grace period (step 1, not step 2).
+    pub fn pq_grace(&self) -> bool {
+        self.pqcoinbase.is_some_and(|r| r.grace(self.height))
     }
 
     pub fn flags_bytes(&self) -> Result<Vec<u8>, String> {

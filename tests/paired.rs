@@ -40,8 +40,9 @@ fn pq_spk(address: &str) -> Vec<u8> {
     s
 }
 
-/// The fake node: JSON-RPC over HTTP/1.1. `getcoinbasetemplatefor` is "Method not found" (only the
-/// test source answers it).
+/// The fake node: JSON-RPC over HTTP/1.1. `getcoinbasetemplatefor` answers for a post-quantum
+/// address only (the test source answers paired jobs), and counts its calls in the template
+/// object's `x-test-cbt-calls`.
 async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -70,8 +71,14 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     let mut error = Value::Null;
                     // Test switches, keys of the template object: `x-test-down` (getblocktemplate
                     // gets no answer), `x-test-submit-fail-once` (the next submitblock gets no
-                    // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow).
+                    // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow),
+                    // `x-test-no-falcon` (getcoinbasetemplatefor refuses an `rqf` address: no Falcon height).
                     let method = body["method"].as_str().unwrap_or("").to_string();
+                    if method == "getcoinbasetemplatefor" {
+                        let mut t = template.lock().unwrap();
+                        let n = t.get("x-test-cbt-calls").and_then(Value::as_u64).unwrap_or(0);
+                        t.as_object_mut().unwrap().insert("x-test-cbt-calls".into(), json!(n + 1));
+                    }
                     let switch = |k: &str| template.lock().unwrap().get(k).cloned().unwrap_or(Value::Null);
                     if method == "getblocktemplate" && switch("x-test-down") == json!(true) {
                         return;
@@ -115,6 +122,28 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                         "validateaddress" => json!({ "isvalid": false }),
                         "z_validateaddress" if a.starts_with("yregtestsapling1") => json!({ "isvalid": true, "address_type": "sapling" }),
                         "z_validateaddress" => json!({ "isvalid": false }),
+                        "getcoinbasetemplatefor" if a.starts_with("rqf") && switch("x-test-no-falcon") == json!(true) => {
+                            let RpcError::Node { code, message } = scheme_inactive(&template.lock().unwrap()) else { unreachable!() };
+                            error = json!({ "code": code, "message": message });
+                            Value::Null
+                        }
+                        "getcoinbasetemplatefor" if a.starts_with("rq") => {
+                            let o = params.get(1).cloned().unwrap_or(Value::Null);
+                            let prev = o["previousblockhash"].as_str().unwrap_or("").to_string();
+                            let txids: Vec<String> = o["txids"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                            let t = template.lock().unwrap().clone();
+                            match answer(&t, &a, &prev, &txids) {
+                                Ok(c) => coinbase_json(&c),
+                                Err(RpcError::Node { code, message }) => {
+                                    error = json!({ "code": code, "message": message });
+                                    Value::Null
+                                }
+                                Err(e) => {
+                                    error = json!({ "code": -1, "message": e.to_string() });
+                                    Value::Null
+                                }
+                            }
+                        }
                         _ => {
                             error = json!({ "code": -32601, "message": "Method not found" });
                             Value::Null
@@ -144,6 +173,11 @@ enum Mode {
     NoMethod,
     /// The node's `coinbase-does-not-fit` refusal (code -1, the string both C++ lines return).
     DoesNotFit,
+    /// The refusal of an address whose signature scheme is not active at the height (both node
+    /// lines' text): FN-DSA-512 on a regtest with no Falcon height.
+    SchemeInactive,
+    /// The refusal of every post-quantum address before PQREADY is active (both node lines' text).
+    PrePqready,
 }
 
 struct FakeSource {
@@ -172,6 +206,21 @@ impl FakeSource {
     fn calls(&self) -> Vec<(String, String, Vec<String>)> {
         self.calls.lock().unwrap().clone()
     }
+}
+
+/// A `getcoinbasetemplatefor` answer as the node sends it.
+fn coinbase_json(c: &CoinbaseFor) -> Value {
+    json!({
+        "data": c.data, "hash": c.hash, "height": c.height, "previousblockhash": c.previousblockhash,
+        "addresstype": c.addresstype, "subsidy": c.subsidy, "fund": c.fund, "fundrule": c.fundrule,
+        "fees": c.fees, "amount": c.amount, "yugenincome": c.yugenincome, "yugenrun": c.yugenrun,
+        "yugenwithheld": c.yugenwithheld, "txcount": c.txcount, "flags": c.flags, "sigops": c.sigops,
+    })
+}
+
+/// The nodes' refusal of a post-quantum address whose signature scheme is not active.
+fn scheme_inactive(t: &Value) -> RpcError {
+    RpcError::Node { code: -5, message: format!("Address type cannot receive a coinbase at height {}: pq (the address's signature scheme is not active at that height)", t["height"]) }
 }
 
 /// A malformed fixture, as an error of the fake call (the fakes return `Result`, so they do not panic).
@@ -242,6 +291,8 @@ impl CoinbaseSource for FakeSource {
             Mode::WrongFees => answer(&t, address, previousblockhash, txids).map(|a| CoinbaseFor { fees: a.fees.wrapping_sub(1), ..a }),
             Mode::NoMethod => Err(RpcError::Node { code: -32601, message: "Method not found".into() }),
             Mode::DoesNotFit => Err(RpcError::Node { code: -1, message: "coinbase-does-not-fit: block size 2000377 exceeds 2000000".into() }),
+            Mode::SchemeInactive => Err(scheme_inactive(&t)),
+            Mode::PrePqready => Err(RpcError::Node { code: -5, message: format!("Address type cannot receive a coinbase at height {}: pq", t["height"]) }),
             Mode::Good => answer(&t, address, previousblockhash, txids),
         };
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -267,14 +318,19 @@ async fn start(text: Option<&str>, source: bool, delay: Duration, concurrency: u
 }
 
 async fn start_limits(text: Option<&str>, source: bool, delay: Duration, limits: yolo::Limits) -> Pool {
+    start_with(text, None, source, delay, limits, |_| {}).await
+}
+
+async fn start_with(text: Option<&str>, payout: Option<&str>, source: bool, delay: Duration, limits: yolo::Limits, setup: impl FnOnce(&mut Value)) -> Pool {
     let template = Arc::new(Mutex::new(serde_json::from_str::<Value>(POOL_TEMPLATE).unwrap()));
+    setup(&mut template.lock().unwrap());
     let submitted = Arc::new(Mutex::new(Vec::new()));
     let node = fake_node(template.clone(), submitted.clone()).await;
     let fake = source.then(|| FakeSource::new(template.clone(), delay));
     let config = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         status_bind: Some("127.0.0.1:0".parse().unwrap()),
-        payout: None,
+        payout: payout.map(String::from),
         text: text.map(|t| t.as_bytes().to_vec()),
         no_flags: false,
         password: None,
@@ -428,7 +484,8 @@ async fn three_kinds_on_one_pool() {
     assert_eq!(cb.vout[0].value, 625_000_489);
 
     let calls = pool.source.as_ref().unwrap().calls();
-    assert!(calls.iter().all(|(a, _, ids)| (a == Z_ADDR || a == PQ_ADDR) && ids.len() == 2), "only paired miners ask, with the bare address: {:?}", calls);
+    // (an FN-DSA-512 username is also checked once at mining.authorize, naming no transactions)
+    assert!(calls.iter().all(|(a, _, ids)| (a == Z_ADDR || a == PQ_ADDR) && (ids.len() == 2 || (a == PQ_ADDR && ids.is_empty()))), "only paired miners ask, with the bare address: {:?}", calls);
     let st = status(pool.status).await;
     assert_eq!(st["minersByKind"], json!({ "p2pkh": 1, "p2sh": 0, "pq": 1, "sapling": 1, "fixed": 0 }), "{}", st);
     let z = st["minerList"].as_array().unwrap().iter().find(|m| m["kind"] == "sapling").unwrap().clone();
@@ -1058,4 +1115,279 @@ async fn pacing_stops_the_pool_when_the_node_comes_back_on_mainnet() {
     assert!(why.contains("\"main\"") && why.contains("--min-block-interval is refused on mainnet"), "{}", why);
     let g = state.lock();
     assert!(!g.node_up && g.generation == generation, "no work was built from the mainnet template");
+}
+
+impl Miner {
+    /// Whether the pool closes this connection within `ms` (lines before the close are skipped).
+    async fn closed(&mut self, ms: u64) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.rd.next_line()).await {
+                Ok(Ok(Some(_))) => continue,
+                Ok(Ok(None)) | Ok(Err(_)) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// PQREADY (ycashd 6.25.0): during step 1 every kind is accepted; when the template reaches step 2
+/// the transparent and the Sapling miners are disconnected, a new one is refused at
+/// mining.authorize with the fix in the message, the post-quantum miner keeps mining, its block
+/// pays post-quantum outputs only, and no coinbase is asked for a Sapling address any more.
+#[tokio::test]
+async fn pqready_step_2_pays_post_quantum_only() {
+    let pool = start(None, true, Duration::ZERO, 2).await;
+    let rule = |step: i64| json!({ "step": step, "step1height": 100, "step2height": 112 });
+    pool.template.lock().unwrap().as_object_mut().unwrap().insert("pqcoinbase".into(), rule(1));
+    // a new parent so that the poller sends work for the template with the rule
+    pool.template.lock().unwrap()["previousblockhash"] = json!(format!("{:062x}cc", 1));
+    wait_for_status(&pool, |s| s["pqcoinbase"]["step"] == json!(1)).await;
+    assert_eq!(status(pool.status).await["pqcoinbase"], json!({ "step": 1, "step1height": 100, "step2height": 112, "pqOnly": false }));
+
+    let mut tm = Miner::connect(pool.addr).await;
+    assert_eq!(tm.authorize(T_ADDR).await["result"], json!(true), "grace: a transparent address is accepted");
+    let mut zm = Miner::connect(pool.addr).await;
+    assert_eq!(zm.authorize(Z_ADDR).await["result"], json!(true), "grace: a Sapling address is accepted");
+    let mut pm = Miner::connect(pool.addr).await;
+    assert_eq!(pm.authorize(PQ_ADDR).await["result"], json!(true));
+    let j = tm.job_on(&pool.template).await;
+    assert_eq!(tm.submit(10, &j).await["result"], json!(true), "grace: a legacy coinbase is mined");
+
+    // step 2 at the next template (height 111, step2height 111)
+    {
+        let mut t = pool.template.lock().unwrap();
+        t["pqcoinbase"] = json!({ "step": 2, "step1height": 100, "step2height": 111 });
+        t["previousblockhash"] = json!(format!("{:062x}dd", 2));
+    }
+    assert!(tm.closed(5000).await, "the transparent miner is disconnected at step 2");
+    assert!(zm.closed(5000).await, "the Sapling miner is disconnected at step 2");
+    wait_for_status(&pool, |s| s["pqcoinbase"]["pqOnly"] == json!(true)).await;
+    let asked_before = pool.source.as_ref().unwrap().calls().len();
+    let j = pm.job_on(&pool.template).await;
+    assert_eq!(pm.submit(11, &j).await["result"], json!(true));
+    let block = pool.submitted.lock().unwrap().last().unwrap().clone();
+    let t: Value = serde_json::from_str(POOL_TEMPLATE).unwrap();
+    let stock = Coinbase::parse(&hex::decode(t["coinbasetxn"]["data"].as_str().unwrap()).unwrap()).unwrap();
+    // the PQ script is 35 bytes where the stock coinbase's P2PKH one is 25
+    let (cb, _, _) = split_block(&block, stock.serialize().len() + 10);
+    let cb = Coinbase::parse(&hex::decode(&cb).unwrap()).unwrap();
+    assert_eq!(cb.sapling_outputs, 0);
+    assert!(cb.vout.iter().all(|o| o.value == 0 || yolo::pq::is_pq_script(&o.script_pubkey)), "every output with value is post-quantum");
+    assert_eq!(cb.vout[0].script_pubkey, pq_spk(PQ_ADDR));
+
+    for (user, kind) in [(T_ADDR.to_string(), "p2pkh"), (format!("{}.rig-1", Z_ADDR), "sapling")] {
+        let mut m = Miner::connect(pool.addr).await;
+        let a = m.authorize(&user).await;
+        let why = a["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(a["result"], json!(false), "{}", user);
+        assert!(why.starts_with("Invalid address: from block 111 (PQREADY step 2)") && why.contains(kind) && why.contains("getnewaddress pq"), "{}", why);
+    }
+    let mut again = Miner::connect(pool.addr).await;
+    assert_eq!(again.authorize(PQ_ADDR).await["result"], json!(true), "a post-quantum address is accepted at step 2");
+    let calls = pool.source.as_ref().unwrap().calls();
+    assert!(calls[asked_before..].iter().all(|(a, _, _)| a == PQ_ADDR), "from step 2 only the post-quantum address is asked for: {:?}", calls[asked_before..].iter().map(|c| &c.0).collect::<Vec<_>>());
+}
+
+async fn wait_for_status(pool: &Pool, ok: impl Fn(&Value) -> bool) {
+    for _ in 0..250 {
+        if ok(&status(pool.status).await) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("status never matched: {}", status(pool.status).await);
+}
+
+/// The PQREADY rule object of a template at height 111 in the grace period (step 1).
+fn grace_rule() -> Value {
+    json!({ "step": 1, "step1height": 100, "step2height": -1 })
+}
+
+/// A new block on the fake node: a new parent and header root (the change key), the same height.
+fn new_block(template: &Arc<Mutex<Value>>, n: u64) {
+    let mut t = template.lock().unwrap();
+    let o = t.as_object_mut().unwrap();
+    o.insert("previousblockhash".into(), json!(format!("{:062x}ee", n)));
+    for k in ["lightclientroothash", "finalsaplingroothash", "blockcommitmentshash"] {
+        if o.contains_key(k) {
+            o.insert(k.into(), json!(format!("{:062x}ef", n)));
+        }
+    }
+}
+
+/// Waits until the pool's template is on the fake node's current parent.
+async fn wait_parent(pool: &Pool) {
+    let want = pool.template.lock().unwrap()["previousblockhash"].as_str().unwrap().to_string();
+    for _ in 0..250 {
+        if pool.state.lock().template.as_ref().is_some_and(|t| t.previousblockhash == want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the pool never reached parent {}", want);
+}
+
+/// The pool's log, captured for one test: `tracing`'s per-thread default, and `#[tokio::test]`
+/// runs the pool's tasks on the test's thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+
+impl Logs {
+    fn capture() -> (Logs, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).with_max_level(tracing::Level::INFO).finish();
+        (logs.clone(), tracing::subscriber::set_default(subscriber))
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+    }
+    async fn wait_for(&self, what: &str) {
+        for _ in 0..250 {
+            if self.text().contains(what) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("never logged {:?}:\n{}", what, self.text());
+    }
+}
+
+/// An FN-DSA-512 username on a node that refuses the scheme at the height (regtest with no Falcon
+/// height) is refused at mining.authorize with the fix; on the next block the node pays one, the
+/// scheme is known active and no further check is made.
+#[tokio::test]
+async fn an_inactive_scheme_username_is_refused_at_authorize() {
+    let pool = start_with(None, None, true, Duration::ZERO, yolo::Limits::default(), |t| {
+        t["pqcoinbase"] = grace_rule();
+    })
+    .await;
+    let source = pool.source.as_ref().unwrap();
+    *source.mode.lock().unwrap() = Mode::SchemeInactive;
+    let mut m = Miner::connect(pool.addr).await;
+    let a = m.authorize(PQ_ADDR).await;
+    let why = a["error"].as_str().unwrap_or_default().to_string();
+    assert_eq!(a["result"], json!(false), "{}", a);
+    assert!(why.starts_with("Invalid address: the network does not admit FN-DSA-512") && why.contains("rqs"), "{}", why);
+    assert_eq!(source.calls().last().map(|c| c.2.len()), Some(0), "the check names no transactions");
+
+    *source.mode.lock().unwrap() = Mode::Good;
+    new_block(&pool.template, 5);
+    wait_parent(&pool).await;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize(PQ_ADDR).await["result"], json!(true), "the node now pays it");
+    *source.mode.lock().unwrap() = Mode::SchemeInactive;
+    let asked = source.calls().len();
+    let mut m2 = Miner::connect(pool.addr).await;
+    assert_eq!(m2.authorize(PQ_ADDR).await["result"], json!(true), "the scheme is known active at this height");
+    assert!(source.calls()[asked..].iter().all(|c| !c.2.is_empty()), "no further scheme check at authorize");
+}
+
+/// Review M-1: the scheme check at mining.authorize is one node call per parent and address,
+/// whatever the answer (the pre-PQREADY one, which is accepted, and the scheme refusal), and no
+/// call at all on a template without the PQREADY rule.
+#[tokio::test]
+async fn repeated_authorizes_ask_the_scheme_once_per_parent() {
+    let pool = start(None, true, Duration::ZERO, 2).await;
+    let source = pool.source.as_ref().unwrap();
+    *source.mode.lock().unwrap() = Mode::PrePqready;
+    let checks = || source.calls().iter().filter(|c| c.2.is_empty()).count();
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize(PQ_ADDR).await["result"], json!(true));
+    assert_eq!(checks(), 0, "no pqcoinbase in the template: no scheme check");
+
+    pool.template.lock().unwrap()["pqcoinbase"] = json!({ "step": 0, "step1height": 200, "step2height": -1 });
+    new_block(&pool.template, 6);
+    wait_parent(&pool).await;
+    for i in 0..4 {
+        let mut m = Miner::connect(pool.addr).await;
+        assert_eq!(m.authorize(PQ_ADDR).await["result"], json!(true), "the pre-PQREADY answer is accepted (attempt {})", i);
+    }
+    assert_eq!(checks(), 1, "one scheme check on this parent");
+
+    *source.mode.lock().unwrap() = Mode::SchemeInactive;
+    new_block(&pool.template, 7);
+    wait_parent(&pool).await;
+    for i in 0..3 {
+        let mut m = Miner::connect(pool.addr).await;
+        assert_eq!(m.authorize(PQ_ADDR).await["result"], json!(false), "refused (attempt {})", i);
+    }
+    assert_eq!(checks(), 2, "the refusal is remembered on its parent");
+}
+
+/// A fixed FN-DSA-512 --payout on a node that refuses the scheme: no job is built, and the
+/// "cannot build work" reason is logged once, not per pump. On the same parent the node is asked
+/// again after `scheme_recheck` (review L-2); once it pays the address, jobs are built again, the
+/// job's coinbase pays the --payout, and on the next block the node is not asked again.
+#[tokio::test]
+async fn an_inactive_scheme_payout_builds_no_job() {
+    let (logs, _guard) = Logs::capture();
+    let limits = yolo::Limits { scheme_recheck: Duration::from_millis(300), ..yolo::Limits::default() };
+    let pool = start_with(None, Some(PQ_ADDR), false, Duration::ZERO, limits, |t| {
+        t["pqcoinbase"] = grace_rule();
+        t.as_object_mut().unwrap().insert("x-test-no-falcon".into(), json!(true));
+    })
+    .await;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize("w").await["result"], json!(true), "a worker name under --payout");
+    assert!(m.notify(1500).await.is_none(), "no job pays an inactive scheme");
+    logs.wait_for("does not admit that scheme").await;
+    assert!(logs.text().matches("cannot build work").count() <= 1, "logged once:\n{}", logs.text());
+
+    // the node is restarted with a Falcon height on the same tip: no new block
+    pool.template.lock().unwrap().as_object_mut().unwrap().remove("x-test-no-falcon");
+    let j = m.job_on(&pool.template).await;
+    logs.wait_for("jobs are built again").await;
+    assert!(pool.state.falcon_known_active(111), "the node's answer is remembered");
+    assert_eq!(m.submit(12, &j).await["result"], json!(true));
+    let block = pool.submitted.lock().unwrap().last().unwrap().clone();
+    let t: Value = serde_json::from_str(POOL_TEMPLATE).unwrap();
+    let stock = Coinbase::parse(&hex::decode(t["coinbasetxn"]["data"].as_str().unwrap()).unwrap()).unwrap();
+    let (cb, _, _) = split_block(&block, stock.serialize().len() + 10);
+    let cb = Coinbase::parse(&hex::decode(&cb).unwrap()).unwrap();
+    assert!(cb.vout.iter().any(|o| o.value > 0 && o.script_pubkey == pq_spk(PQ_ADDR)), "the coinbase pays the --payout");
+
+    // known active: the next block asks nothing
+    let calls = pool.template.lock().unwrap()["x-test-cbt-calls"].as_u64().unwrap();
+    new_block(&pool.template, 8);
+    let _ = m.job_on(&pool.template).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(pool.template.lock().unwrap()["x-test-cbt-calls"].as_u64().unwrap(), calls, "no scheme check once the scheme is known active");
+}
+
+/// PQREADY step 1 begins while a legacy miner is connected: it is warned once, as a new one is.
+#[tokio::test]
+async fn the_grace_warning_reaches_a_connected_miner_once() {
+    let (logs, _guard) = Logs::capture();
+    let pool = start(None, true, Duration::ZERO, 2).await;
+    let mut tm = Miner::connect(pool.addr).await;
+    assert_eq!(tm.authorize(T_ADDR).await["result"], json!(true));
+    let _ = tm.job_on(&pool.template).await;
+    assert!(!logs.text().contains("grace period, refused"), "no rule yet");
+    pool.template.lock().unwrap()["pqcoinbase"] = grace_rule();
+    new_block(&pool.template, 9);
+    let _ = tm.job_on(&pool.template).await;
+    logs.wait_for("accepted during the PQREADY grace period").await;
+    new_block(&pool.template, 10);
+    let _ = tm.job_on(&pool.template).await;
+    let warned = logs.text().matches("accepted during the PQREADY grace period").count();
+    assert_eq!(warned, 1, "{}", logs.text());
 }
