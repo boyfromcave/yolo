@@ -21,6 +21,7 @@ use tracing::{debug, info, warn};
 use crate::codec::dsha256;
 use crate::pairs::{classify_address, split_username, PayoutKind};
 use crate::poller::job_time;
+use crate::rpc::SchemeVerdict;
 use crate::state::{MinerInfo, State};
 use crate::work::{assemble_block, assemble_header, build_paired_work, build_work, meets_target, share_target, BuildParams, Submit, Work};
 
@@ -89,39 +90,62 @@ fn grace_warning(index: u64, address: &str, kind: &PayoutKind, rule: crate::pq::
 }
 
 /// An FN-DSA-512 username on a node not yet seen to admit that scheme at the current height: asks
-/// `getcoinbasetemplatefor` for it once (no transactions named) and returns the refusal when the
-/// node answers that the scheme is not active. Any other answer, or no template or paired source
-/// yet, accepts as before: yolo does not guess.
-async fn scheme_refusal(state: &State, address: &str, kind: &PayoutKind) -> Option<String> {
-    let PayoutKind::Pq(spk) = kind else { return None };
+/// `getcoinbasetemplatefor` for it (no transactions named) and returns the refusal when the node
+/// answers that the scheme is not active. Any other answer, or no template or paired source yet,
+/// accepts as before: yolo does not guess. The second value is whether the node was asked: such an
+/// attempt is never refunded to the IP's budget (review M-1).
+///
+/// The call is made only when the template carries `pqcoinbase` (the network has a step 1
+/// height): yolo cannot see whether PQREADY itself is active at the next height, but it can see
+/// that rule, and without it consensus never refuses a coinbase over its scheme
+/// (`bad-cb-pq-scheme-inactive` applies from step 1). A settled answer, the refusal and the
+/// pre-PQREADY one included, is remembered per (parent, address) for `Limits::scheme_recheck`
+/// ([`Shared::scheme_answer`]), so repeated authorizes of one address cost one call per parent.
+async fn scheme_refusal(state: &State, address: &str, kind: &PayoutKind) -> (Option<String>, bool) {
+    let PayoutKind::Pq(spk) = kind else { return (None, false) };
     if !crate::pq::is_fn_dsa_script(spk) {
-        return None;
+        return (None, false);
     }
-    let source = state.coinbase.clone()?;
+    let Some(source) = state.coinbase.clone() else { return (None, false) };
     let (height, prev) = {
         let g = state.lock();
         if g.template_stale() {
-            return None;
+            return (None, false);
         }
-        let t = g.template.as_ref()?;
+        let Some(t) = g.template.as_ref().filter(|t| t.pqcoinbase.is_some()) else { return (None, false) };
         (t.height, t.previousblockhash.to_ascii_lowercase())
     };
     if state.falcon_known_active(height) {
-        return None;
+        return (None, false);
     }
-    let a = address.to_string();
-    match tokio::task::spawn_blocking(move || source.coinbase_for(&a, &prev, &[])).await {
-        Ok(Ok(_)) => {
-            state.saw_falcon(height);
-            None
+    let verdict = match state.scheme_answer(&prev, address) {
+        Some(v) => return (refusal_for(v, height), false),
+        None => {
+            let (a, p) = (address.to_string(), prev.clone());
+            match tokio::task::spawn_blocking(move || source.coinbase_for(&a, &p, &[])).await {
+                Ok(Ok(_)) => {
+                    state.saw_falcon(height);
+                    Some(SchemeVerdict::Active)
+                }
+                Ok(Err(e)) => {
+                    let v = e.scheme_verdict();
+                    if v != Some(SchemeVerdict::Inactive) {
+                        debug!("scheme check for {}: {} (accepted)", shown(address), e);
+                    }
+                    v
+                }
+                Err(_) => None,
+            }
         }
-        Ok(Err(e)) if e.is_scheme_inactive() => Some(crate::pq::scheme_inactive_refusal(height)),
-        Ok(Err(e)) => {
-            debug!("scheme check for {}: {} (accepted)", shown(address), e);
-            None
-        }
-        Err(_) => None,
-    }
+    };
+    // a transient answer (None) settles nothing: accepted, and asked again next time
+    let Some(v) = verdict else { return (None, true) };
+    state.remember_scheme_answer(&prev, address, v);
+    (refusal_for(v, height), true)
+}
+
+fn refusal_for(v: SchemeVerdict, height: u32) -> Option<String> {
+    (v == SchemeVerdict::Inactive).then(|| crate::pq::scheme_inactive_refusal(height))
 }
 
 pub fn make_nonce1(client_index: u64) -> String {
@@ -547,7 +571,13 @@ impl Client {
             let work = match build_work(template, &state.policy, state.equihash, &params) {
                 Ok(w) => Some(w),
                 Err(e) => {
-                    warn!("miner {}: cannot build work: {}", self.index, e);
+                    // every pump of every miner meets the same reason: logged once a minute
+                    let why = e.to_string();
+                    if state.log_build_failure(&why) {
+                        warn!("miner {}: cannot build work: {} (said once a minute)", self.index, why);
+                    } else {
+                        debug!("miner {}: cannot build work: {}", self.index, why);
+                    }
                     None
                 }
             };
@@ -706,10 +736,7 @@ impl Client {
                 };
                 match answer {
                     Ok(Some(kind)) => {
-                        if was_cached {
-                            // answered without the node: the attempt is given back
-                            state.authorize_refund(self.peer.ip());
-                        } else {
+                        if !was_cached {
                             state.cache_address(&address, Some(kind.clone()));
                         }
                         let rule = state.lock().template.as_ref().map(|t| (t.pq_only(), t.pq_grace(), t.pqcoinbase));
@@ -724,7 +751,12 @@ impl Client {
                                 self.grace_warned = true;
                             }
                         }
-                        if let Some(why) = scheme_refusal(state, &address, &kind).await {
+                        let (refused, asked) = scheme_refusal(state, &address, &kind).await;
+                        if was_cached && !asked && refused.is_none() {
+                            // answered without the node: the attempt is given back
+                            state.authorize_refund(self.peer.ip());
+                        }
+                        if let Some(why) = refused {
                             out.push_str(&msg_auth_failed(&id, &why));
                             warn!("miner {}: {} refused: {}", self.index, shown(&address), why);
                             return Action::Disconnect;

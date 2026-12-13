@@ -21,7 +21,11 @@
   `mining.authorize` (until the node has paid such an address) and refused with the fix when the
   node answers that the scheme is not active at the height (regtest with no Falcon height); a fixed
   FN-DSA-512 `--payout` is checked once per block and gets no job while the node refuses it. Any
-  other answer is taken as before.
+  other settled answer is taken as before. Asked only when the template carries `pqcoinbase`; a
+  settled answer (the refusal and the pre-PQREADY answer included) is reused per block and address
+  for up to `scheme_recheck` (60 s), an authorize that asked the node is not refunded, transient
+  errors are not remembered, and the answers are forgotten when the node goes down and comes back.
+  The `--payout` check runs on a thread of its own, as `getblocktemplate` does.
 - When step 1 begins, each already-connected miner on a transparent or Sapling address is logged
   once with the warning a new one gets at `mining.authorize`.
 - The `--payout` fix text names koganyd's `mining.miner_address`; the README says PQ usernames get

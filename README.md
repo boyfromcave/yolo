@@ -204,11 +204,16 @@ Invalid address: from block <step2height> (PQREADY step 2) this pool pays post-q
   FN-DSA-512 (`…qf…`) is admitted from the node's Falcon height: 0 on mainnet and testnet, none on
   regtest unless ycashd runs `-pqfalcon=1` (or `-pqfalconheight=<h>`) or koganyd sets
   `activation_heights.pq_falcon_height`. yolo learns it from the node: for an FN-DSA-512 username
-  it asks `getcoinbasetemplatefor` once at `mining.authorize` (until the node has paid such an
-  address at that height or below), and refuses the username with the fix (`Invalid address: the
-  network does not admit FN-DSA-512 addresses …`) when the node answers that the scheme is not
-  active. A fixed FN-DSA-512 `--payout` is asked about once per block: while the node refuses the
-  scheme, no job is built and the log names the fix. Any other answer is taken as before.
+  it asks `getcoinbasetemplatefor` at `mining.authorize` (until the node has paid such an address
+  at that height or below), and refuses the username with the fix (`Invalid address: the network
+  does not admit FN-DSA-512 addresses …`) when the node answers that the scheme is not active. A
+  fixed FN-DSA-512 `--payout` is asked about once per block: while the node refuses the scheme, no
+  job is built and the log names the fix. Any other settled answer (PQREADY not active yet) is
+  taken as before. Both checks are made only when the template carries `pqcoinbase` (without a
+  step 1 height consensus never refuses a coinbase over its scheme); a settled answer is reused
+  for that block and address for at most a minute, an authorize that asked the node is charged to
+  the IP's budget, a transient error (downloading blocks, `yellowback-unhealthy`, a timeout) is not
+  remembered, and every answer is forgotten when the node goes away and comes back.
 - **`--payout`** (the pool's own address, every block) must be a PQ address of the pool from
   step 2: with a transparent one, yolo logs the fix (`restart yolo with --payout set to a
   post-quantum address …`) when step 1 begins and as an error at step 2, and from step 2 hands out
