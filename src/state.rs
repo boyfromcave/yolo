@@ -354,6 +354,8 @@ impl Shared {
     pub fn forget_scheme_answers(&self) {
         self.falcon_seen_at.store(-1, Ordering::Relaxed);
         self.scheme_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // an upgraded node may know addresses the old one called invalid
+        self.address_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// The node's remembered answer on `address`'s scheme for `parent`, if given within

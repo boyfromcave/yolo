@@ -33,6 +33,10 @@ const Z_ADDR: &str = "yregtestsapling1sqvnkwrm8ll82v8v7lertpt879usgxqflr9f00px6y
 const PQ_ADDR: &str = "rqfAbcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ1";
 
 fn pq_spk(address: &str) -> Vec<u8> {
+    // an address of the vector files has its real script; the made-up ones a script of their own
+    if let Some(a) = yolo::pq::decode_address(address) {
+        return a.script();
+    }
     let mut h = dsha256(address.as_bytes()).to_vec();
     let mut s = vec![0x20];
     s.append(&mut h);
@@ -72,6 +76,7 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     // Test switches, keys of the template object: `x-test-down` (getblocktemplate
                     // gets no answer), `x-test-submit-fail-once` (the next submitblock gets no
                     // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow),
+                    // `x-test-pqfeatures` (`getblockchaininfo.pqfeatures`, absent on a node before beta7),
                     // `x-test-no-falcon` (getcoinbasetemplatefor refuses an `rqf` address: no Falcon height).
                     let method = body["method"].as_str().unwrap_or("").to_string();
                     if method == "getcoinbasetemplatefor" {
@@ -94,7 +99,9 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     }
                     let result = match method.as_str() {
                         // `x-test-chain` in the template object: the chain this fake node says it is
-                        "getblockchaininfo" => json!({ "chain": template.lock().unwrap().get("x-test-chain").and_then(Value::as_str).unwrap_or("regtest"), "blocks": 110 }),
+                        "getblockchaininfo" => {
+                            json!({ "chain": template.lock().unwrap().get("x-test-chain").and_then(Value::as_str).unwrap_or("regtest"), "blocks": 110, "pqfeatures": switch("x-test-pqfeatures") })
+                        }
                         "getblocktemplate" => template.lock().unwrap().clone(),
                         "submitblock" => {
                             // the chain moves on: a new parent and header root, the same height (the
@@ -118,6 +125,11 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                             Value::Null
                         }
                         "validateaddress" if a == T_ADDR => json!({ "isvalid": true, "scriptPubKey": T_SPK }),
+                        // a beta7 node with a Bonsai height decodes `rqb`; without one, and before beta7, it is invalid
+                        "validateaddress" if a.starts_with("rqb") => match switch("x-test-pqfeatures")["bonsai"].is_object() {
+                            true => json!({ "isvalid": true, "scriptPubKey": hex::encode(pq_spk(&a)), "pqscheme": 3, "pqschemename": "Bonsai" }),
+                            false => json!({ "isvalid": false }),
+                        },
                         "validateaddress" if a.starts_with("rq") && a.len() == 53 => json!({ "isvalid": true, "scriptPubKey": hex::encode(pq_spk(&a)), "pqscheme": 2 }),
                         "validateaddress" => json!({ "isvalid": false }),
                         "z_validateaddress" if a.starts_with("yregtestsapling1") => json!({ "isvalid": true, "address_type": "sapling" }),
@@ -1371,6 +1383,98 @@ async fn an_inactive_scheme_payout_builds_no_job() {
     let _ = m.job_on(&pool.template).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(pool.template.lock().unwrap()["x-test-cbt-calls"].as_u64().unwrap(), calls, "no scheme check once the scheme is known active");
+}
+
+/// A regtest Bonsai address and its script, from the node's `pq_bonsai_vectors.json`.
+fn bonsai_vector() -> (String, String) {
+    let v: Value = serde_json::from_str(include_str!("vectors/pq_bonsai_vectors.json")).unwrap();
+    let k = &v["keys"][0];
+    (k["addresses"]["regtest"].as_str().unwrap().to_string(), k["script"].as_str().unwrap().to_string())
+}
+fn bonsai_feature(nextblock: bool) -> Value {
+    json!({ "peerminimum": 270400, "bonsai": { "height": 100, "useheight": 112, "nextblock": nextblock } })
+}
+/// The coinbase of the last submitted block.
+fn submitted_coinbase(pool: &Pool) -> Coinbase {
+    let block = pool.submitted.lock().unwrap().last().unwrap().clone();
+    let t: Value = serde_json::from_str(POOL_TEMPLATE).unwrap();
+    let stock = Coinbase::parse(&hex::decode(t["coinbasetxn"]["data"].as_str().unwrap()).unwrap()).unwrap();
+    let (cb, _, _) = split_block(&block, stock.serialize().len() + 10);
+    Coinbase::parse(&hex::decode(&cb).unwrap()).unwrap()
+}
+
+/// Beta7: a Bonsai username is refused on a node before beta7 and until the node says
+/// `pqfeatures.bonsai.nextblock`; then its block's coinbase pays the vector's script.
+#[tokio::test]
+async fn a_bonsai_username_is_paid_once_the_node_allows_it() {
+    let (address, script) = bonsai_vector();
+    // the node "changes" below without going away, so its address answers must not be kept
+    let limits = yolo::Limits { address_cache_ttl: Duration::ZERO, ..yolo::Limits::default() };
+    let pool = start_with(None, None, true, Duration::ZERO, limits, |t| {
+        t["pqcoinbase"] = json!({ "step": 2, "step1height": 100, "step2height": 105 });
+    })
+    .await;
+    let source = pool.source.as_ref().unwrap();
+    // a 6.25 node: the address is not one it knows
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize(&address).await["error"], json!("Invalid address"));
+    // a beta7 node before the first use
+    pool.template.lock().unwrap()["x-test-pqfeatures"] = bonsai_feature(false);
+    for i in 0..2 {
+        let mut m = Miner::connect(pool.addr).await;
+        let a = m.authorize(&address).await;
+        assert_eq!(a["result"], json!(false), "attempt {}: {}", i, a);
+        assert!(a["error"].as_str().unwrap().contains("cannot be paid in the next block"), "{}", a);
+    }
+    assert!(source.calls().is_empty(), "no coinbase was asked for");
+    // the first use begins with the next block
+    pool.template.lock().unwrap()["x-test-pqfeatures"] = bonsai_feature(true);
+    new_block(&pool.template, 21);
+    wait_parent(&pool).await;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize(&address).await["result"], json!(true));
+    let j = m.job_on(&pool.template).await;
+    assert_eq!(m.submit(3, &j).await["result"], json!(true));
+    let cb = submitted_coinbase(&pool);
+    assert_eq!(hex::encode(&cb.vout[0].script_pubkey), script);
+    assert!(cb.vout[0].value > 0);
+}
+
+/// Beta7: a multisig address is refused with the reason, whatever the node says about it.
+#[tokio::test]
+async fn a_multisig_username_is_refused() {
+    let v: Value = serde_json::from_str(include_str!("vectors/pq_multisig_static.json")).unwrap();
+    let address = v["policies"][0]["addresses"]["regtest"].as_str().unwrap();
+    let pool = start_with(None, None, true, Duration::ZERO, yolo::Limits::default(), |t| {
+        t["x-test-pqfeatures"] = json!({ "multisig": { "height": 100, "useheight": 100, "nextblock": true, "maxk": 5, "maxn": 16 } });
+    })
+    .await;
+    let mut m = Miner::connect(pool.addr).await;
+    let a = m.authorize(address).await;
+    assert_eq!(a["result"], json!(false), "{}", a);
+    assert!(a["error"].as_str().unwrap().contains("(multisig) address"), "{}", a);
+    let rpc = RpcClient::new("http://127.0.0.1:1", &RpcAuth { user: "u".into(), password: "p".into() });
+    assert!(yolo::resolve_payout(&rpc, address).await.unwrap_err().contains("(multisig) address"), "as --payout: said before the node is asked");
+}
+
+/// Beta7: a fixed Bonsai --payout builds no job until the node allows it, then pays the vector's script.
+#[tokio::test]
+async fn a_bonsai_payout_builds_no_job_before_its_time() {
+    let (logs, _guard) = Logs::capture();
+    let (address, script) = bonsai_vector();
+    let pool = start_with(None, Some(&address), false, Duration::ZERO, yolo::Limits::default(), |t| {
+        t["x-test-pqfeatures"] = bonsai_feature(false);
+    })
+    .await;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize("w").await["result"], json!(true), "a worker name under --payout");
+    assert!(m.notify(1500).await.is_none(), "no job pays it too early");
+    logs.wait_for("is a Bonsai address and it cannot be paid").await;
+    pool.template.lock().unwrap()["x-test-pqfeatures"] = bonsai_feature(true);
+    new_block(&pool.template, 22);
+    let j = m.job_on(&pool.template).await;
+    assert_eq!(m.submit(3, &j).await["result"], json!(true));
+    assert!(submitted_coinbase(&pool).vout.iter().any(|o| o.value > 0 && hex::encode(&o.script_pubkey) == script));
 }
 
 /// PQREADY step 1 begins while a legacy miner is connected: it is warned once, as a new one is.

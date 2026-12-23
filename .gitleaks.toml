@@ -1,8 +1,8 @@
 # gitleaks configuration (the `gitleaks` job of .github/workflows/secops.yml; SECURITY-CI.md).
-# The default rule set, plus one path allowlist: the one vector file, nothing else under tests/vectors.
+# The default rule set, plus a path allowlist: these vector files, nothing else under tests/vectors.
 [extend]
 useDefault = true
 
 [[allowlists]]
-description = "Test vectors copied from the node (pq_address_vectors.json: post-quantum addresses of fixed test key hashes such as all zeros); public Base58 strings, never keys."
-paths = ['''^tests/vectors/pq_address_vectors\.json$''']
+description = "Test vectors copied from the node (pq_address_vectors.json: post-quantum addresses of fixed test key hashes such as all zeros) or the workspace (pq_multisig_static.json), and beta7's pq_bonsai_vectors.json: fixed test seeds, keys, signatures and addresses; never keys of a live network."
+paths = ['''^tests/vectors/pq_(address_vectors|bonsai_vectors|multisig_static)\.json$''']

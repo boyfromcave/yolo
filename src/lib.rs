@@ -56,7 +56,7 @@ pub struct Config {
 /// Resolves `--payout` to its scriptPubKey with `validateaddress`, retrying while the node is
 /// unreachable; an invalid or shielded address is a startup error.
 pub async fn resolve_payout(rpc: &RpcClient, address: &str) -> Result<Payout, String> {
-    if let Some(why) = pairs::yugen_refusal(address) {
+    if let Some(why) = pairs::yugen_refusal(address).or_else(|| pairs::multisig_refusal(address)) {
         return Err(format!("--payout {}: {}", address, why));
     }
     loop {
