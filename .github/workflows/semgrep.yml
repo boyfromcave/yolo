@@ -26,7 +26,7 @@ on:
   # not nightly, and only for the due dates that `sync` checks.
   push:
     branches: [upgrade/pqready]
-    paths-ignore: &text ['**/*.md', 'docs/**']
+    paths-ignore: &text ['**/*.md', 'docs/**', 'contrib/semgrep/findings/**']
   pull_request:
     paths-ignore: *text
   schedule:

@@ -78,7 +78,7 @@
   "fail_on": [
     "critical"
   ],
-  "base_branch": "upgrade/vault",
+  "base_branch": "upgrade/pqready",
   "branch_prefix": "semgrep/",
   "pr_labels": [
     "security",
