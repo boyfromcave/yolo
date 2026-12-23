@@ -77,7 +77,8 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     // gets no answer), `x-test-submit-fail-once` (the next submitblock gets no
                     // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow),
                     // `x-test-pqfeatures` (`getblockchaininfo.pqfeatures`, absent on a node before beta7),
-                    // `x-test-no-info` (getblockchaininfo gets no answer),
+                    // `x-test-no-info` (getblockchaininfo gets no answer), `x-test-best` (its
+                    // `bestblockhash`, when it is not the template's parent),
                     // `x-test-no-falcon` (getcoinbasetemplatefor refuses an `rqf` address: no Falcon height).
                     let method = body["method"].as_str().unwrap_or("").to_string();
                     if method == "getcoinbasetemplatefor" {
@@ -104,7 +105,9 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     let result = match method.as_str() {
                         // `x-test-chain` in the template object: the chain this fake node says it is
                         "getblockchaininfo" => {
-                            json!({ "chain": template.lock().unwrap().get("x-test-chain").and_then(Value::as_str).unwrap_or("regtest"), "blocks": 110, "pqfeatures": switch("x-test-pqfeatures") })
+                            let t = template.lock().unwrap().clone();
+                            let best = t.get("x-test-best").unwrap_or(&t["previousblockhash"]);
+                            json!({ "chain": t.get("x-test-chain").and_then(Value::as_str).unwrap_or("regtest"), "blocks": 110, "bestblockhash": best, "pqfeatures": t.get("x-test-pqfeatures") })
                         }
                         "getblocktemplate" => template.lock().unwrap().clone(),
                         "submitblock" => {
@@ -1245,6 +1248,17 @@ async fn wait_parent(pool: &Pool) {
     panic!("the pool never reached parent {}", want);
 }
 
+/// Waits until the pool sees the fake node up, or down.
+async fn wait_node_up(pool: &Pool, up: bool) {
+    for _ in 0..500 {
+        if pool.state.lock().node_up == up {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the pool never saw node_up {}", up);
+}
+
 /// The pool's log, captured for one test: `tracing`'s per-thread default, and `#[tokio::test]`
 /// runs the pool's tasks on the test's thread.
 #[derive(Clone, Default)]
@@ -1444,6 +1458,44 @@ async fn a_bonsai_username_is_paid_once_the_node_allows_it() {
     assert!(cb.vout[0].value > 0);
 }
 
+/// Beta7: a node that does not answer, or answers for another tip than the template's parent, does not
+/// get a Bonsai username accepted, and neither is remembered.
+#[tokio::test]
+async fn a_bonsai_username_needs_an_answer_for_this_parent() {
+    let (address, _) = bonsai_vector();
+    let pool = start_with(None, None, true, Duration::ZERO, yolo::Limits::default(), |t| {
+        t["x-test-pqfeatures"] = bonsai_feature(true);
+    })
+    .await;
+    for (switch, value) in [("x-test-no-info", json!(true)), ("x-test-best", json!("ab".repeat(32)))] {
+        pool.template.lock().unwrap()[switch] = value;
+        let a = Miner::connect(pool.addr).await.authorize(&address).await;
+        assert_eq!(a["result"], json!(false), "{}: {}", switch, a);
+        assert!(a["error"].as_str().unwrap().contains("did not say"), "{}: {}", switch, a);
+        pool.template.lock().unwrap().as_object_mut().unwrap().remove(switch);
+    }
+    assert_eq!(Miner::connect(pool.addr).await.authorize(&address).await["result"], json!(true));
+}
+
+/// Beta7: a node upgraded behind the pool knows Bonsai addresses the old one called invalid: the
+/// remembered address answers are dropped when it comes back.
+#[tokio::test]
+async fn an_upgraded_node_is_asked_about_an_address_again() {
+    let (address, _) = bonsai_vector();
+    let pool = start_with(None, None, true, Duration::ZERO, yolo::Limits::default(), |_| {}).await;
+    assert_eq!(Miner::connect(pool.addr).await.authorize(&address).await["error"], json!("Invalid address"));
+    pool.template.lock().unwrap()["x-test-down"] = json!(true);
+    wait_node_up(&pool, false).await;
+    {
+        let mut t = pool.template.lock().unwrap();
+        t["x-test-pqfeatures"] = bonsai_feature(true);
+        t["x-test-down"] = json!(false);
+    }
+    wait_node_up(&pool, true).await;
+    let a = Miner::connect(pool.addr).await.authorize(&address).await;
+    assert_eq!(a["result"], json!(true), "{}", a);
+}
+
 /// Beta7: a multisig address is refused with the reason, whatever the node says about it.
 #[tokio::test]
 async fn a_multisig_username_is_refused() {
@@ -1458,7 +1510,9 @@ async fn a_multisig_username_is_refused() {
     assert_eq!(a["result"], json!(false), "{}", a);
     assert!(a["error"].as_str().unwrap().contains("(multisig) address"), "{}", a);
     let rpc = RpcClient::new("http://127.0.0.1:1", &RpcAuth { user: "u".into(), password: "p".into() });
-    assert!(yolo::resolve_payout(&rpc, address).await.unwrap_err().contains("(multisig) address"), "as --payout: said before the node is asked");
+    // asking this node would be retried without end
+    let payout = tokio::time::timeout(Duration::from_secs(3), yolo::resolve_payout(&rpc, address)).await.expect("said before the node is asked");
+    assert!(payout.unwrap_err().contains("(multisig) address"), "as --payout");
 }
 
 /// Beta7: a fixed Bonsai --payout builds no job until the node allows it, then pays the vector's script.
@@ -1479,6 +1533,25 @@ async fn a_bonsai_payout_builds_no_job_before_its_time() {
     let j = m.job_on(&pool.template).await;
     assert_eq!(m.submit(3, &j).await["result"], json!(true));
     assert!(submitted_coinbase(&pool).vout.iter().any(|o| o.value > 0 && hex::encode(&o.script_pubkey) == script));
+}
+
+/// Beta7: a pool that starts with a Bonsai --payout builds no job while its node does not answer, or
+/// answers for another tip than the template's parent.
+#[tokio::test]
+async fn a_bonsai_payout_builds_no_job_without_an_answer_at_start() {
+    let (address, _) = bonsai_vector();
+    for (switch, value) in [("x-test-no-info", json!(true)), ("x-test-best", json!("ab".repeat(32)))] {
+        let pool = start_with(None, Some(&address), false, Duration::ZERO, yolo::Limits::default(), |t| {
+            t["x-test-pqfeatures"] = bonsai_feature(true);
+            t[switch] = value;
+        })
+        .await;
+        let mut m = Miner::connect(pool.addr).await;
+        assert_eq!(m.authorize("w").await["result"], json!(true));
+        assert!(m.notify(1500).await.is_none(), "{}: no job without an answer", switch);
+        pool.template.lock().unwrap().as_object_mut().unwrap().remove(switch);
+        let _ = m.job_on(&pool.template).await;
+    }
 }
 
 /// Beta7: a fixed Bonsai --payout, allowed on one parent, and a node that then does not say whether it

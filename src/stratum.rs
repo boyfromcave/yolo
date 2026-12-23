@@ -147,33 +147,30 @@ async fn scheme_refusal(state: &State, address: &str, kind: &PayoutKind) -> (Opt
     (refusal_for(v, height), true)
 }
 
-/// A Bonsai username (beta7): refused unless the node says a Bonsai address may be paid in the next
-/// block ([`crate::pq::bonsai_usable`]). Unlike the FN-DSA-512 check this one is closed by default: a node
-/// that does not answer refuses the miner too, who may try again. The answer is the network's, not the
-/// address's, so it is asked once per parent (and again after `Limits::scheme_recheck`). The second
-/// value is whether the node was asked.
+/// A Bonsai username: refused unless the node says it may be paid in the block after the template's
+/// parent ([`crate::pq::bonsai_usable`]), and, unlike an FN-DSA-512 one, also when the node gives no
+/// answer. The answer is the same for every address: remembered per parent. The second value is
+/// whether the node was asked.
 async fn bonsai_refusal(state: &State) -> (Option<String>, bool) {
     const KEY: &str = "bonsai";
     let refusal = |v: SchemeVerdict| (v != SchemeVerdict::Active).then(crate::pq::bonsai_refusal);
+    let no_answer = || Some("Invalid address: the pool's node did not say whether a Bonsai address can be paid; try again".to_string());
     let parent = {
         let g = state.lock();
         g.template.as_ref().filter(|_| !g.template_stale()).map(|t| t.previousblockhash.to_ascii_lowercase())
     };
-    if let Some(v) = parent.as_deref().and_then(|p| state.scheme_answer(p, KEY)) {
+    let Some(parent) = parent else { return (no_answer(), false) };
+    if let Some(v) = state.scheme_answer(&parent, KEY) {
         return (refusal(v), false);
     }
     let rpc = state.rpc.clone();
-    let verdict = match tokio::task::spawn_blocking(move || rpc.getblockchaininfo()).await {
-        Ok(Ok(info)) if crate::pq::bonsai_usable(&info) => SchemeVerdict::Active,
-        Ok(Ok(_)) => SchemeVerdict::Inactive,
-        answer => {
-            debug!("Bonsai check: {:?}", answer.map(|r| r.map(|_| ())));
-            return (Some("Invalid address: the pool's node did not say whether a Bonsai address can be paid; try again".into()), true);
-        }
+    let answer = tokio::task::spawn_blocking(move || rpc.getblockchaininfo()).await;
+    let Some(usable) = answer.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|info| crate::pq::bonsai_usable(info, &parent)) else {
+        debug!("Bonsai check: no answer for parent {}: {:?}", parent, answer.map(|r| r.map(|_| ())));
+        return (no_answer(), true);
     };
-    if let Some(p) = parent {
-        state.remember_scheme_answer(&p, KEY, verdict);
-    }
+    let verdict = if usable { SchemeVerdict::Active } else { SchemeVerdict::Inactive };
+    state.remember_scheme_answer(&parent, KEY, verdict);
     (refusal(verdict), true)
 }
 

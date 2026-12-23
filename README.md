@@ -214,12 +214,11 @@ Invalid address: from block <step2height> (PQREADY step 2) this pool pays post-q
   for that block and address for at most a minute, an authorize that asked the node is charged to
   the IP's budget, a transient error (downloading blocks, `yellowback-unhealthy`, a timeout) is not
   remembered, and every answer is forgotten when the node goes away and comes back.
-- **Bonsai** (beta7, `…qb…`, `getnewaddress pqbonsai`) works only on a network that has a Bonsai height
-  (test networks only) and once the node says `getblockchaininfo.pqfeatures.bonsai.nextblock: true`. yolo asks
-  for that once per block. Until then, and when the node does not answer, a Bonsai username is
-  refused and a Bonsai `--payout` gets no job. A Bonsai key can sign only a limited number of
-  times, and a pool that collects its rewards at one address signs once for every reward it spends: for
-  `--payout` use an FN-DSA-512 address (`sqf…`) or a Bonsai custody key.
+- **Bonsai** (beta7, `…qb…`, `getnewaddress pqbonsai`; test networks only) is paid once the node says
+  `getblockchaininfo.pqfeatures.bonsai.nextblock: true` for the current tip. Until then, and when the
+  node does not answer, a Bonsai username is refused and a Bonsai `--payout` gets no job. A Bonsai key
+  can sign only a limited number of times, and a pool address signs once for every reward it spends:
+  use an FN-DSA-512 `--payout` (`sqf…`) or a Bonsai custody key.
 - **A shared (multisig) address** (`sqk…`/`tqk…`/`rqk…`) cannot receive a block reward and is refused,
   as a username and as `--payout`. Mine to an address of one key and move the coins from a wallet.
 - **`--payout`** (the pool's own address, every block) must be a PQ address of the pool from

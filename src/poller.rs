@@ -161,11 +161,9 @@ async fn check_payout_scheme(state: &State, last: &mut Option<PayoutScheme>, t: 
     *last = Some(PayoutScheme { parent, inactive, at: Instant::now() });
 }
 
-/// A fixed Bonsai `--payout` (beta7): no job pays it unless the node says a Bonsai address may be paid
-/// in the next block (`getblockchaininfo.pqfeatures.bonsai.nextblock`), asked once per parent and
-/// again after `Limits::scheme_recheck`. With no answer the last one stands for the same parent only:
-/// on a new parent, which after a reorganisation can be below the first use, no job is built until
-/// the node answers. A block that pays the address too early is refused.
+/// A fixed Bonsai `--payout`: no job pays it unless the node says it may be paid in the block after
+/// this parent ([`crate::pq::bonsai_usable`]). With no answer an earlier one stands for the same parent
+/// only: after a reorganisation a new parent can be below the first use.
 async fn check_bonsai_payout(state: &State, address: &str, last: &mut Option<PayoutScheme>, t: &mut BlockTemplate) {
     let parent = t.previousblockhash.to_ascii_lowercase();
     if let Some(l) = last.as_ref().filter(|l| l.parent == parent && l.at.elapsed() < state.limits.scheme_recheck) {
@@ -174,14 +172,13 @@ async fn check_bonsai_payout(state: &State, address: &str, last: &mut Option<Pay
     }
     let was = last.as_ref().map(|l| l.inactive);
     let rpc = state.rpc.clone();
-    let inactive = match on_own_thread("yolo-scheme", move || rpc.getblockchaininfo()).await {
-        Ok(Ok(info)) => !crate::pq::bonsai_usable(&info),
-        answer => {
-            debug!("--payout Bonsai check: {:?} (no new verdict on this parent; asked again at the next poll)", answer.map(|r| r.map(|_| ())));
-            t.payout_scheme_inactive = last.as_ref().is_none_or(|l| l.parent != parent || l.inactive);
-            return;
-        }
+    let answer = on_own_thread("yolo-scheme", move || rpc.getblockchaininfo()).await;
+    let Some(usable) = answer.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|info| crate::pq::bonsai_usable(info, &parent)) else {
+        debug!("--payout Bonsai check: no answer for parent {}: {:?} (asked again at the next poll)", parent, answer.map(|r| r.map(|_| ())));
+        t.payout_scheme_inactive = last.as_ref().is_none_or(|l| l.parent != parent || l.inactive);
+        return;
     };
+    let inactive = !usable;
     if inactive && was != Some(true) {
         error!("--payout {} is a Bonsai address and it cannot be paid at height {} on this network: no job is built; {}", address, t.height, crate::pq::BONSAI_PAYOUT_FIX);
     } else if !inactive && was == Some(true) {

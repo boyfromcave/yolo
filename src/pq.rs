@@ -25,8 +25,6 @@ use crate::tx::Coinbase;
 
 /// `OP_CHECKPQSIG`.
 pub const OP_CHECKPQSIG: u8 = 0xc2;
-/// `OP_CHECKPQMULTISIG` (beta7).
-pub const OP_CHECKPQMULTISIG: u8 = 0xc3;
 /// The length of a PQ key-hash script: `0x20 <key hash: 32> OP_1|OP_2|OP_3 OP_CHECKPQSIG`.
 pub const PQ_SCRIPT_LEN: usize = 35;
 /// How a miner fixes a refused payout address (said at `mining.authorize` and in the log). No
@@ -96,22 +94,18 @@ pub fn is_bonsai_script(spk: &[u8]) -> bool {
     is_pq_script(spk) && spk[33] == 0x53
 }
 
-/// `getblockchaininfo.pqfeatures.bonsai.nextblock`: whether a Bonsai address may be paid in the next
-/// block. Absent (a node before beta7, a network without a Bonsai height, ycash-dd) means no.
-pub fn bonsai_usable(blockchaininfo: &serde_json::Value) -> bool {
-    blockchaininfo["pqfeatures"]["bonsai"]["nextblock"] == serde_json::Value::Bool(true)
+/// Whether a Bonsai address may be paid in the block after `parent`
+/// (`getblockchaininfo.pqfeatures.bonsai.nextblock`; absent means no). None: the answer is about
+/// another tip (`bestblockhash`), so it says nothing about that block.
+pub fn bonsai_usable(blockchaininfo: &serde_json::Value, parent: &str) -> Option<bool> {
+    let tip = blockchaininfo["bestblockhash"].as_str()?;
+    tip.eq_ignore_ascii_case(parent).then(|| blockchaininfo["pqfeatures"]["bonsai"]["nextblock"] == serde_json::Value::Bool(true))
 }
 
 /// The refusal for a Bonsai payout address before it may be paid. No quotes or backslashes: it is
 /// written into a JSON string as is.
 pub fn bonsai_refusal() -> String {
     "Invalid address: a Bonsai address (sqb, tqb, rqb) cannot be paid in the next block on this network; mine to an sqf... or sqs... address (tqf/tqs on testnet, rqf/rqs on regtest)".into()
-}
-
-/// Whether `spk` is a Falcon multisig output (`0x20 <policy hash: 32> OP_2 OP_CHECKPQMULTISIG`): no
-/// coinbase may pay one in beta7 (it is not on the node's post-quantum coinbase list).
-pub fn is_multisig_script(spk: &[u8]) -> bool {
-    spk.len() == PQ_SCRIPT_LEN && spk[0] == 0x20 && spk[33] == 0x52 && spk[34] == OP_CHECKPQMULTISIG
 }
 
 /// The refusal for an FN-DSA-512 payout address the node does not admit at `height`. No quotes
@@ -284,6 +278,11 @@ mod tests {
         assert_eq!(decode_address("zregtestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"), None);
     }
 
+    /// A Falcon multisig output: `0x20 <policy hash: 32> OP_2 OP_CHECKPQMULTISIG`.
+    fn is_multisig_script(spk: &[u8]) -> bool {
+        spk.len() == PQ_SCRIPT_LEN && spk[0] == 0x20 && spk[33..] == [0x52, 0xc3]
+    }
+
     fn sha256_hex(b: &[u8]) -> String {
         use sha2::Digest;
         hex::encode(sha2::Sha256::digest(b))
@@ -326,14 +325,17 @@ mod tests {
     #[test]
     fn bonsai_needs_the_nodes_word() {
         let info = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
-        assert!(bonsai_usable(&info(r#"{"pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":true}}}"#)));
+        let yes = r#"{"bestblockhash":"ab","pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":true}}}"#;
+        assert_eq!(bonsai_usable(&info(yes), "AB"), Some(true));
+        assert_eq!(bonsai_usable(&info(yes), "cd"), None, "about another tip");
+        assert_eq!(bonsai_usable(&info(&yes.replace("bestblockhash", "x")), "ab"), None, "about no known tip");
         for no in [
-            r#"{"chain":"test"}"#,
-            r#"{"pqfeatures":{"peerminimum":0,"multisig":{"nextblock":true}}}"#,
-            r#"{"pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":false}}}"#,
-            r#"{"pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":"true"}}}"#,
+            r#"{"bestblockhash":"ab","chain":"test"}"#,
+            r#"{"bestblockhash":"ab","pqfeatures":{"peerminimum":0,"multisig":{"nextblock":true}}}"#,
+            r#"{"bestblockhash":"ab","pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":false}}}"#,
+            r#"{"bestblockhash":"ab","pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":"true"}}}"#,
         ] {
-            assert!(!bonsai_usable(&info(no)), "{}", no);
+            assert_eq!(bonsai_usable(&info(no), "ab"), Some(false), "{}", no);
         }
         let why = bonsai_refusal();
         assert!(!why.contains('"') && !why.contains('\\') && !BONSAI_PAYOUT_FIX.contains('"'), "written into a JSON string as is");
@@ -366,7 +368,7 @@ mod tests {
         bad[33] = 0x54;
         assert!(!is_pq_script(&bad), "scheme 4 is not a PQ script");
         bad[33] = 0x52;
-        bad[34] = OP_CHECKPQMULTISIG;
+        bad[34] = 0xc3;
         assert!(!is_pq_script(&bad) && is_multisig_script(&bad), "a multisig output is not a payout");
         let mut bad = s.clone();
         bad[34] = 0xac;
