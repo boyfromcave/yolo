@@ -145,6 +145,9 @@ pub fn build_coinbase(t: &BlockTemplate, policy: &Policy, p: &BuildParams) -> Re
         // The node refused this --payout's signature scheme at this height (an FN-DSA-512
         // address on a network with no Falcon height yet): from PQREADY step 1 the block would be
         // refused (bad-cb-pq-scheme-inactive), and before it the reward could not be spent.
+        if crate::pq::is_bonsai_script(&fixed.script_pubkey) {
+            return Err(format!("--payout {} is a Bonsai address and the node does not say it may be paid at height {}; no job is built: {}", fixed.address, t.height, crate::pq::BONSAI_PAYOUT_FIX));
+        }
         return Err(format!("--payout {} is an FN-DSA-512 address and the node does not admit that scheme at height {}; no job is built: {}", fixed.address, t.height, crate::pq::SCHEME_PAYOUT_FIX));
     }
     if t.pq_only() {

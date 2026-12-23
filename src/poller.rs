@@ -84,7 +84,7 @@ fn log_pq_step(state: &State, previous: Option<&BlockTemplate>, t: &BlockTemplat
     }
 }
 
-/// The poller's last settled answer on a fixed FN-DSA-512 `--payout`'s scheme.
+/// The poller's last settled answer on a fixed FN-DSA-512 or Bonsai `--payout`'s scheme.
 struct PayoutScheme {
     parent: String,
     inactive: bool,
@@ -102,7 +102,12 @@ struct PayoutScheme {
 /// nothing: the previous parent's verdict stands (the Falcon height is fixed per network) and the
 /// node is asked again at the next poll (review L-1). The call runs on a thread of its own, as
 /// `getblocktemplate` does (audit H-3, review L-4).
+///
+/// A Bonsai `--payout` goes to [`check_bonsai_payout`].
 async fn check_payout_scheme(state: &State, last: &mut Option<PayoutScheme>, t: &mut BlockTemplate) {
+    if let Some(payout) = state.policy.payout.as_ref().filter(|p| crate::pq::is_bonsai_script(&p.script_pubkey)) {
+        return check_bonsai_payout(state, &payout.address, last, t).await;
+    }
     let Some(payout) = state.policy.payout.as_ref().filter(|p| crate::pq::is_fn_dsa_script(&p.script_pubkey)) else { return };
     if t.pqcoinbase.is_none() || state.falcon_known_active(t.height) {
         return;
@@ -152,6 +157,33 @@ async fn check_payout_scheme(state: &State, last: &mut Option<PayoutScheme>, t: 
             return;
         }
     };
+    t.payout_scheme_inactive = inactive;
+    *last = Some(PayoutScheme { parent, inactive, at: Instant::now() });
+}
+
+/// A fixed Bonsai `--payout`: no job pays it unless the node says it may be paid in the block after
+/// this parent ([`crate::pq::bonsai_usable`]). With no answer an earlier one stands for the same parent
+/// only: after a reorganisation a new parent can be below the first use.
+async fn check_bonsai_payout(state: &State, address: &str, last: &mut Option<PayoutScheme>, t: &mut BlockTemplate) {
+    let parent = t.previousblockhash.to_ascii_lowercase();
+    if let Some(l) = last.as_ref().filter(|l| l.parent == parent && l.at.elapsed() < state.limits.scheme_recheck) {
+        t.payout_scheme_inactive = l.inactive;
+        return;
+    }
+    let was = last.as_ref().map(|l| l.inactive);
+    let rpc = state.rpc.clone();
+    let answer = on_own_thread("yolo-scheme", move || rpc.getblockchaininfo()).await;
+    let Some(usable) = answer.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|info| crate::pq::bonsai_usable(info, &parent)) else {
+        debug!("--payout Bonsai check: no answer for parent {}: {:?} (asked again at the next poll)", parent, answer.map(|r| r.map(|_| ())));
+        t.payout_scheme_inactive = last.as_ref().is_none_or(|l| l.parent != parent || l.inactive);
+        return;
+    };
+    let inactive = !usable;
+    if inactive && was != Some(true) {
+        error!("--payout {} is a Bonsai address and it cannot be paid at height {} on this network: no job is built; {}", address, t.height, crate::pq::BONSAI_PAYOUT_FIX);
+    } else if !inactive && was == Some(true) {
+        info!("--payout {}: Bonsai addresses can be paid at height {}; jobs are built again", address, t.height);
+    }
     t.payout_scheme_inactive = inactive;
     *last = Some(PayoutScheme { parent, inactive, at: Instant::now() });
 }

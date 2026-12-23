@@ -228,7 +228,8 @@ pub struct ValidateAddress {
     #[serde(rename = "scriptPubKey")]
     pub script_pubkey: Option<String>,
     pub ismine: Option<bool>,
-    /// Present for a post-quantum address only (1 = SLH-DSA-SHA2-128s, 2 = FN-DSA-512).
+    /// Present for a post-quantum address only (1 = SLH-DSA-SHA2-128s, 2 = FN-DSA-512,
+    /// 3 = Bonsai).
     pub pqscheme: Option<i64>,
 }
 

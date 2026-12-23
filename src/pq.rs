@@ -25,7 +25,7 @@ use crate::tx::Coinbase;
 
 /// `OP_CHECKPQSIG`.
 pub const OP_CHECKPQSIG: u8 = 0xc2;
-/// The length of a PQ key-hash script: `0x20 <key hash: 32> OP_1|OP_2 OP_CHECKPQSIG`.
+/// The length of a PQ key-hash script: `0x20 <key hash: 32> OP_1|OP_2|OP_3 OP_CHECKPQSIG`.
 pub const PQ_SCRIPT_LEN: usize = 35;
 /// How a miner fixes a refused payout address (said at `mining.authorize` and in the log). No
 /// quotes or backslashes: it is written into a JSON string as is.
@@ -35,6 +35,10 @@ pub const PQ_PAYOUT_FIX: &str = "restart yolo with --payout set to a post-quantu
 /// How an operator fixes an FN-DSA-512 `--payout` the node does not admit (regtest with no Falcon
 /// height).
 pub const SCHEME_PAYOUT_FIX: &str = "restart yolo with --payout set to an SLH-DSA-SHA2-128s address (sqs..., tqs..., rqs...), or give the node a Falcon height (ycashd -pqfalcon=1 or -pqfalconheight=<h>, koganyd activation_heights.pq_falcon_height)";
+
+/// How an operator fixes a Bonsai `--payout` the node does not admit yet.
+pub const BONSAI_PAYOUT_FIX: &str =
+    "restart yolo with --payout set to an sqf... or sqs... address (tqf/tqs on testnet, rqf/rqs on regtest), or wait until the node says pqfeatures.bonsai.nextblock true";
 
 /// `getblocktemplate.pqcoinbase` / `getcoinbasetemplatefor.pqcoinbase`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -69,9 +73,10 @@ impl PqCoinbase {
     }
 }
 
-/// Whether `spk` is a PQ key-hash script: `0x20 <32 bytes> OP_1|OP_2 OP_CHECKPQSIG`.
+/// Whether `spk` is a PQ key-hash script: `0x20 <32 bytes> OP_1|OP_2|OP_3 OP_CHECKPQSIG`. The shape
+/// only: whether the network admits the scheme is asked separately.
 pub fn is_pq_script(spk: &[u8]) -> bool {
-    spk.len() == PQ_SCRIPT_LEN && spk[0] == 0x20 && matches!(spk[33], 0x51 | 0x52) && spk[34] == OP_CHECKPQSIG
+    spk.len() == PQ_SCRIPT_LEN && spk[0] == 0x20 && matches!(spk[33], 0x51..=0x53) && spk[34] == OP_CHECKPQSIG
 }
 
 /// Whether `spk` is an FN-DSA-512 (scheme 2, `OP_2`) PQ key-hash script: the one scheme with an
@@ -80,6 +85,27 @@ pub fn is_pq_script(spk: &[u8]) -> bool {
 /// `activation_heights.pq_falcon_height`). SLH-DSA (scheme 1) is admitted wherever PQREADY is.
 pub fn is_fn_dsa_script(spk: &[u8]) -> bool {
     is_pq_script(spk) && spk[33] == 0x52
+}
+
+/// Whether `spk` is a Bonsai (scheme 3, `OP_3`) PQ key-hash script (beta7, quantum spec §2.1a). Only
+/// some networks have a Bonsai height, and its use starts later than consensus admits it, so it is
+/// paid only while the node says so ([`bonsai_usable`]).
+pub fn is_bonsai_script(spk: &[u8]) -> bool {
+    is_pq_script(spk) && spk[33] == 0x53
+}
+
+/// Whether a Bonsai address may be paid in the block after `parent`
+/// (`getblockchaininfo.pqfeatures.bonsai.nextblock`; absent means no). None: the answer is about
+/// another tip (`bestblockhash`), so it says nothing about that block.
+pub fn bonsai_usable(blockchaininfo: &serde_json::Value, parent: &str) -> Option<bool> {
+    let tip = blockchaininfo["bestblockhash"].as_str()?;
+    tip.eq_ignore_ascii_case(parent).then(|| blockchaininfo["pqfeatures"]["bonsai"]["nextblock"] == serde_json::Value::Bool(true))
+}
+
+/// The refusal for a Bonsai payout address before it may be paid. No quotes or backslashes: it is
+/// written into a JSON string as is.
+pub fn bonsai_refusal() -> String {
+    "Invalid address: a Bonsai address (sqb, tqb, rqb) cannot be paid in the next block on this network; mine to an sqf... or sqs... address (tqf/tqs on testnet, rqf/rqs on regtest)".into()
 }
 
 /// The refusal for an FN-DSA-512 payout address the node does not admit at `height`. No quotes
@@ -113,7 +139,7 @@ pub enum Network {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqAddress {
     pub network: Network,
-    /// 1 = SLH-DSA-SHA2-128s, 2 = FN-DSA-512.
+    /// 1 = SLH-DSA-SHA2-128s, 2 = FN-DSA-512, 3 = Bonsai.
     pub scheme: u8,
     pub key_hash: [u8; 32],
 }
@@ -131,18 +157,22 @@ impl PqAddress {
 }
 
 /// The 3-byte versions of plain-YEC PQ addresses (D-9: the scheme shows in the third character).
-const VERSIONS: [([u8; 3], Network, u8); 6] = [
+const VERSIONS: [([u8; 3], Network, u8); 9] = [
     ([0x4d, 0xdd, 0x04], Network::Main, 2),
     ([0x4d, 0xde, 0x6a], Network::Main, 1),
     ([0x4f, 0x65, 0x19], Network::Test, 2),
     ([0x4f, 0x66, 0x7f], Network::Test, 1),
     ([0x4c, 0x54, 0xef], Network::Regtest, 2),
     ([0x4c, 0x56, 0x55], Network::Regtest, 1),
+    ([0x4d, 0xdc, 0x8c], Network::Main, 3),
+    ([0x4f, 0x64, 0xa1], Network::Test, 3),
+    ([0x4c, 0x54, 0x77], Network::Regtest, 3),
 ];
 
-/// Decodes a plain-YEC PQ address (`sqf`/`sqs`, `tqf`/`tqs`, `rqf`/`rqs`; Base58Check of a
+/// Decodes a plain-YEC PQ address (`sqf`/`sqs`/`sqb`, `tqf`/`tqs`/`tqb`, `rqf`/`rqs`/`rqb`; Base58Check of a
 /// 3-byte version and a 32-byte key hash, 53 characters). None for anything else, the older form
-/// without a scheme letter and Yellowback (`yb…`) addresses included. yolo validates payout
+/// without a scheme letter, multisig (`sqk…`) and Yellowback (`yb…`) addresses included. A Bonsai
+/// address is valid only on a network with a Bonsai height, which the node knows. yolo validates payout
 /// addresses with the node (`validateaddress`, which states `pqscheme` and the script); this
 /// decoder is the reference the tests check those answers and the node's vectors against.
 pub fn decode_address(address: &str) -> Option<PqAddress> {
@@ -248,6 +278,69 @@ mod tests {
         assert_eq!(decode_address("zregtestsapling1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"), None);
     }
 
+    /// A Falcon multisig output: `0x20 <policy hash: 32> OP_2 OP_CHECKPQMULTISIG`.
+    fn is_multisig_script(spk: &[u8]) -> bool {
+        spk.len() == PQ_SCRIPT_LEN && spk[0] == 0x20 && spk[33..] == [0x52, 0xc3]
+    }
+
+    fn sha256_hex(b: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(b))
+    }
+
+    /// Beta7. `pq_bonsai_vectors.json` is a byte-identical copy of ycash6 `src/test/data/` at `fcb4dd35d`,
+    /// `pq_multisig_static.json` of the workspace's `scripts/data/` at `9ecbaa7`.
+    #[test]
+    fn beta7_vectors() {
+        let file = include_str!("../tests/vectors/pq_bonsai_vectors.json");
+        assert_eq!(sha256_hex(file.as_bytes()), "f58582c7bb02748bb977266102f30080fa0578138add21f869bb4075a53161e4");
+        let v: serde_json::Value = serde_json::from_str(file).unwrap();
+        for k in v["keys"].as_array().unwrap() {
+            for (name, network) in [("main", Network::Main), ("test", Network::Test), ("regtest", Network::Regtest)] {
+                let a = decode_address(k["addresses"][name].as_str().unwrap()).unwrap();
+                assert_eq!((a.network, a.scheme, hex::encode(a.key_hash)), (network, 3, k["keyhash"].as_str().unwrap().to_string()));
+                assert_eq!(hex::encode(a.script()), k["script"].as_str().unwrap());
+                assert!(is_bonsai_script(&a.script()));
+            }
+        }
+        for x in v["invalid_addresses"].as_array().unwrap() {
+            let reason = x["reason"].as_str().unwrap();
+            // another network's address, or a network without a Bonsai height: the node's answer decides
+            if reason != "no-bonsai-height" && !reason.starts_with("network-") {
+                assert_eq!(decode_address(x["address"].as_str().unwrap()), None, "{}", reason);
+            }
+        }
+        let file = include_str!("../tests/vectors/pq_multisig_static.json");
+        assert_eq!(sha256_hex(file.as_bytes()), "d027bf3c0f30b51b6911ba32a015c3419e153c2e0157e626e580c9cb59b211d7");
+        let v: serde_json::Value = serde_json::from_str(file).unwrap();
+        for p in v["policies"].as_array().unwrap() {
+            assert!(is_multisig_script(&hex::decode(p["script"].as_str().unwrap()).unwrap()));
+            for a in p["addresses"].as_object().unwrap().values() {
+                assert_eq!(decode_address(a.as_str().unwrap()), None);
+                assert!(crate::pairs::multisig_refusal(a.as_str().unwrap()).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn bonsai_needs_the_nodes_word() {
+        let info = |v: &str| serde_json::from_str::<serde_json::Value>(v).unwrap();
+        let yes = r#"{"bestblockhash":"ab","pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":true}}}"#;
+        assert_eq!(bonsai_usable(&info(yes), "AB"), Some(true));
+        assert_eq!(bonsai_usable(&info(yes), "cd"), None, "about another tip");
+        assert_eq!(bonsai_usable(&info(&yes.replace("bestblockhash", "x")), "ab"), None, "about no known tip");
+        for no in [
+            r#"{"bestblockhash":"ab","chain":"test"}"#,
+            r#"{"bestblockhash":"ab","pqfeatures":{"peerminimum":0,"multisig":{"nextblock":true}}}"#,
+            r#"{"bestblockhash":"ab","pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":false}}}"#,
+            r#"{"bestblockhash":"ab","pqfeatures":{"bonsai":{"height":1,"useheight":9,"nextblock":"true"}}}"#,
+        ] {
+            assert_eq!(bonsai_usable(&info(no), "ab"), Some(false), "{}", no);
+        }
+        let why = bonsai_refusal();
+        assert!(!why.contains('"') && !why.contains('\\') && !BONSAI_PAYOUT_FIX.contains('"'), "written into a JSON string as is");
+    }
+
     #[test]
     fn fn_dsa_scripts_and_the_scheme_refusal() {
         let mut s = vec![0x20];
@@ -271,7 +364,12 @@ mod tests {
         assert!(is_pq_script(&s));
         let mut bad = s.clone();
         bad[33] = 0x53;
-        assert!(!is_pq_script(&bad), "scheme 3 is not a PQ script");
+        assert!(is_pq_script(&bad) && is_bonsai_script(&bad) && !is_fn_dsa_script(&bad));
+        bad[33] = 0x54;
+        assert!(!is_pq_script(&bad), "scheme 4 is not a PQ script");
+        bad[33] = 0x52;
+        bad[34] = 0xc3;
+        assert!(!is_pq_script(&bad) && is_multisig_script(&bad), "a multisig output is not a payout");
         let mut bad = s.clone();
         bad[34] = 0xac;
         assert!(!is_pq_script(&bad));

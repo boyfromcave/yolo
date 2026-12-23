@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — beta7 (ycashd 6.25.0-beta7)
+
+- A Bonsai address (scheme 3, `sqb`/`tqb`/`rqb`) is a payout address where the node says
+  `getblockchaininfo.pqfeatures.bonsai.nextblock: true`. Before that, on a node without the
+  object, and when the node does not answer, a Bonsai username is refused at `mining.authorize` and a
+  Bonsai `--payout` gets no job.
+- A multisig address (`sqk`/`tqk`/`rqk`) is refused with the reason, as a username and as `--payout`.
+- Every other address and a 6.25 node work as before.
+
 ## Unreleased — PQREADY (ycashd 6.25.0-beta6)
 
 - The PQREADY two-step coinbase rule (`pqcoinbase` in `getblocktemplate`, rpcversion 14; yolo does

@@ -90,7 +90,7 @@ impl PayoutKind {
             if v.pqscheme.is_some() {
                 // PQREADY: the node's script must be the 35-byte PQ key-hash script, and the
                 // scheme it states the one the script carries.
-                let scheme_ok = v.pqscheme.and_then(|n| u8::try_from(n).ok()).is_some_and(|n| matches!(n, 1 | 2) && spk.get(33) == Some(&(0x50 + n)));
+                let scheme_ok = v.pqscheme.and_then(|n| u8::try_from(n).ok()).is_some_and(|n| matches!(n, 1..=3) && spk.get(33) == Some(&(0x50 + n)));
                 return (crate::pq::is_pq_script(&spk) && scheme_ok).then_some(PayoutKind::Pq(spk));
             }
             return match spk.as_slice() {
@@ -112,6 +112,16 @@ pub fn yugen_refusal(address: &str) -> Option<String> {
     const PREFIXES: [&str; 6] = ["yqtf", "yqrf", "yqtk", "yqrk", "yqf", "yqk"];
     PREFIXES.iter().any(|p| address.starts_with(p)).then(|| {
         "Invalid address: a Yugen address (yq...) cannot receive a block reward; mine to a Sapling, post-quantum (sqf/sqs) or transparent address and move the coins to Yugen from your wallet"
+            .to_string()
+    })
+}
+
+/// The refusal for a Falcon multisig address (beta7: `sqk`/`tqk`/`rqk`): a coinbase output may pay a
+/// key-hash script only. Said before the node is asked, so an older node gives the same reason. None:
+/// not a multisig address.
+pub fn multisig_refusal(address: &str) -> Option<String> {
+    ["sqk", "tqk", "rqk"].iter().any(|p| address.starts_with(p)).then(|| {
+        "Invalid address: a shared (multisig) address (sqk, tqk, rqk) cannot receive a block reward; mine to a post-quantum address of one key (sqf... or sqs...) and move the coins to the shared address from your wallet"
             .to_string()
     })
 }
@@ -815,7 +825,13 @@ mod tests {
         assert!(PayoutKind::classify(&va(true, Some(guide), Some(2)), None).is_none(), "scheme 2 but OP_1 in the script");
         assert!(PayoutKind::classify(&va(true, Some(&guide[..68]), Some(1)), None).is_none());
         assert!(PayoutKind::classify(&va(true, Some(p2pkh), Some(1)), None).is_none());
-        assert!(PayoutKind::classify(&va(true, Some(&format!("20{}53c2", "11".repeat(32))), Some(3)), None).is_none());
+        // Bonsai is scheme 3 with OP_3 (whether it may be paid now is asked separately); scheme 4 is unknown, and a
+        // multisig output is not a payout even if a node were to give it a scheme
+        assert!(matches!(PayoutKind::classify(&va(true, Some(&format!("20{}53c2", "11".repeat(32))), Some(3)), None), Some(PayoutKind::Pq(_))));
+        assert!(PayoutKind::classify(&va(true, Some(&format!("20{}52c2", "11".repeat(32))), Some(3)), None).is_none());
+        assert!(PayoutKind::classify(&va(true, Some(&format!("20{}54c2", "11".repeat(32))), Some(4)), None).is_none());
+        assert!(PayoutKind::classify(&va(true, Some(&format!("20{}52c3", "11".repeat(32))), None), None).is_none());
+        assert!(PayoutKind::classify(&va(true, Some(&format!("20{}52c3", "11".repeat(32))), Some(2)), None).is_none());
         assert_eq!(PayoutKind::classify(&va(true, Some(p2pkh), None), None).unwrap().swap_script(), Some(&hex::decode(p2pkh).unwrap()[..]));
         // a script of no known shape, and a valid answer without a script, are refused
         assert!(PayoutKind::classify(&va(true, Some(&pq), None), None).is_none());

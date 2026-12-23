@@ -194,9 +194,9 @@ Invalid address: from block <step2height> (PQREADY step 2) this pool pays post-q
   gets no work, and only the pool's log says why: on mainnet today that is every PQ username. From
   PQREADY: `sqf…` (FN-DSA-512, `getnewaddress pq`) or
   `sqs…` (SLH-DSA-SHA2-128s, `getnewaddress pqslh`) on mainnet, `tqf…`/`tqs…` on testnet,
-  `rqf…`/`rqs…` on regtest, 53 characters, optionally with a worker label (`<address>.<label>`).
+  `rqf…`/`rqs…` on regtest, 53 characters (on some test networks also Bonsai, below), optionally with a worker label (`<address>.<label>`).
   yolo validates it with the node's `validateaddress`, which returns the 35-byte script
-  (`0x20 <key hash> OP_1|OP_2 OP_CHECKPQSIG`) and `pqscheme`; an answer whose script is not that
+  (`0x20 <key hash> OP_1|OP_2|OP_3 OP_CHECKPQSIG`) and `pqscheme`; an answer whose script is not that
   shape, or whose scheme is not the script's, is refused. The older PQ form without a scheme
   letter, and Yellowback addresses (`yb…`), are not payout addresses. PQ usernames are paid by
   paired jobs (above).
@@ -214,6 +214,13 @@ Invalid address: from block <step2height> (PQREADY step 2) this pool pays post-q
   for that block and address for at most a minute, an authorize that asked the node is charged to
   the IP's budget, a transient error (downloading blocks, `yellowback-unhealthy`, a timeout) is not
   remembered, and every answer is forgotten when the node goes away and comes back.
+- **Bonsai** (beta7, `…qb…`, `getnewaddress pqbonsai`; test networks only) is paid once the node says
+  `getblockchaininfo.pqfeatures.bonsai.nextblock: true` for the current tip. Until then, and when the
+  node does not answer, a Bonsai username is refused and a Bonsai `--payout` gets no job. A Bonsai key
+  can sign only a limited number of times, and a pool address signs once for every reward it spends:
+  use an FN-DSA-512 `--payout` (`sqf…`) or a Bonsai custody key.
+- **A shared (multisig) address** (`sqk…`/`tqk…`/`rqk…`) cannot receive a block reward and is refused,
+  as a username and as `--payout`. Mine to an address of one key and move the coins from a wallet.
 - **`--payout`** (the pool's own address, every block) must be a PQ address of the pool from
   step 2: with a transparent one, yolo logs the fix (`restart yolo with --payout set to a
   post-quantum address …`) when step 1 begins and as an error at step 2, and from step 2 hands out

@@ -131,7 +131,8 @@ pub struct BlockTemplate {
     pub left_out: usize,
     /// Set by the poller when the node has refused the fixed `--payout` (an FN-DSA-512 address)
     /// for this template's parent because its signature scheme is not admitted at the height
-    /// ([`crate::rpc::RpcError::is_scheme_inactive`]): no swap job is built from it.
+    /// ([`crate::rpc::RpcError::is_scheme_inactive`]), or does not say that a Bonsai `--payout` may be
+    /// paid ([`crate::pq::bonsai_usable`]): no swap job is built from it.
     #[serde(skip)]
     pub payout_scheme_inactive: bool,
 }

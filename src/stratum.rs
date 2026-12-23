@@ -103,6 +103,9 @@ fn grace_warning(index: u64, address: &str, kind: &PayoutKind, rule: crate::pq::
 /// ([`Shared::scheme_answer`]), so repeated authorizes of one address cost one call per parent.
 async fn scheme_refusal(state: &State, address: &str, kind: &PayoutKind) -> (Option<String>, bool) {
     let PayoutKind::Pq(spk) = kind else { return (None, false) };
+    if crate::pq::is_bonsai_script(spk) {
+        return bonsai_refusal(state).await;
+    }
     if !crate::pq::is_fn_dsa_script(spk) {
         return (None, false);
     }
@@ -142,6 +145,33 @@ async fn scheme_refusal(state: &State, address: &str, kind: &PayoutKind) -> (Opt
     let Some(v) = verdict else { return (None, true) };
     state.remember_scheme_answer(&prev, address, v);
     (refusal_for(v, height), true)
+}
+
+/// A Bonsai username: refused unless the node says it may be paid in the block after the template's
+/// parent ([`crate::pq::bonsai_usable`]), and, unlike an FN-DSA-512 one, also when the node gives no
+/// answer. The answer is the same for every address: remembered per parent. The second value is
+/// whether the node was asked.
+async fn bonsai_refusal(state: &State) -> (Option<String>, bool) {
+    const KEY: &str = "bonsai";
+    let refusal = |v: SchemeVerdict| (v != SchemeVerdict::Active).then(crate::pq::bonsai_refusal);
+    let no_answer = || Some("Invalid address: the pool's node did not say whether a Bonsai address can be paid; try again".to_string());
+    let parent = {
+        let g = state.lock();
+        g.template.as_ref().filter(|_| !g.template_stale()).map(|t| t.previousblockhash.to_ascii_lowercase())
+    };
+    let Some(parent) = parent else { return (no_answer(), false) };
+    if let Some(v) = state.scheme_answer(&parent, KEY) {
+        return (refusal(v), false);
+    }
+    let rpc = state.rpc.clone();
+    let answer = tokio::task::spawn_blocking(move || rpc.getblockchaininfo()).await;
+    let Some(usable) = answer.as_ref().ok().and_then(|r| r.as_ref().ok()).and_then(|info| crate::pq::bonsai_usable(info, &parent)) else {
+        debug!("Bonsai check: no answer for parent {}: {:?}", parent, answer.map(|r| r.map(|_| ())));
+        return (no_answer(), true);
+    };
+    let verdict = if usable { SchemeVerdict::Active } else { SchemeVerdict::Inactive };
+    state.remember_scheme_answer(&parent, KEY, verdict);
+    (refusal(verdict), true)
 }
 
 fn refusal_for(v: SchemeVerdict, height: u32) -> Option<String> {
@@ -715,7 +745,7 @@ impl Client {
                         return Action::Disconnect;
                     }
                 };
-                if let Some(why) = crate::pairs::yugen_refusal(&address) {
+                if let Some(why) = crate::pairs::yugen_refusal(&address).or_else(|| crate::pairs::multisig_refusal(&address)) {
                     out.push_str(&msg_auth_failed(&id, &why));
                     warn!("miner {}: {} refused: {}", self.index, shown(&address), why);
                     return Action::Disconnect;
