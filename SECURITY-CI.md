@@ -1,19 +1,20 @@
 # Security CI
 
-yolo is network-facing (miners connect to its stratum port), so every push, PR and night runs the
-security legs below. Only Semgrep and Dependabot ever open PRs, and few of them: at most one rolling PR
+yolo is network-facing (miners connect to its stratum port), so every pull request runs the
+`secops.yml` legs below, and one that changes more than text or scanner files runs all legs that apply to it (the
+"Runs on" column). Only Semgrep and Dependabot ever open PRs, and few of them: at most one rolling PR
 per Semgrep severity bucket and one grouped Dependabot security PR per ecosystem. Everything else
 reports to *Security → Code scanning* (one category per tool) and the run's step summary.
 
 | Leg | Workflow / job | Runs on | Gate | Results |
 |---|---|---|---|---|
-| Semgrep (semgrep-rules `rust`, `bash`, `dockerfile`, `generic/secrets`, `yaml/github-actions`; Trail of Bits `rs`, `generic`, `yaml/github-actions`; yolo's own `contrib/semgrep/rules/`) | `semgrep.yml` | PR (diff-aware), push, nightly 02:17 UTC | PR fails on a new **critical** finding | code scanning `semgrep`, rolling PRs `semgrep/<bucket>` |
-| CodeQL (`rust`, `actions`; `security-extended`, build-mode none) | `codeql.yml` | PR, push to `upgrade/vault`, weekly | code scanning's own PR check (new alerts only) | code scanning `codeql/<language>` |
-| zizmor (workflow security, default persona) | `secops.yml` `zizmor` | PR, push to `upgrade/vault`, nightly 03:43 UTC | fails on any finding | code scanning `zizmor` |
-| gitleaks (secrets) | `secops.yml` `gitleaks` | PR (its commits), push/nightly/dispatch (full history) | fails on a leak not in `.gitleaksignore` | code scanning `gitleaks` (values redacted) |
-| OSV-Scanner (`Cargo.lock`, hash-locked pip requirements) | `secops.yml` `osv-scanner` | PR, push, nightly | fails on a known vulnerability not in `osv-scanner.toml` | code scanning `osv-scanner` |
-| cargo-deny (licences, sources, bans, advisories) + cargo-audit | `ci.yml` `audit` | every push and PR | fails on an advisory / policy breach | job log |
-| Code-scanning triage (reviewed dismissals) | `code-scanning.yml` | push to `upgrade/vault` changing the dismissals file, nightly 03:53 UTC, dispatch (`dry_run`) | none; dismisses alerts listed in `contrib/secops/code-scanning-dismissals.json` | job log, artifact `code-scanning-alerts` |
+| Semgrep (semgrep-rules `rust`, `bash`, `dockerfile`, `generic/secrets`, `yaml/github-actions`; Trail of Bits `rs`, `generic`, `yaml/github-actions`; yolo's own `contrib/semgrep/rules/`) | `semgrep.yml` | PR (diff-aware) and push to `upgrade/pqready` (full), not for text alone; weekly (full) | PR fails on a new **critical** finding | code scanning `semgrep`, rolling PRs `semgrep/<bucket>` |
+| CodeQL (`rust`, `actions`; `security-extended`, build-mode none) | `codeql.yml` | PR that changes code or workflows, weekly | code scanning's own PR check (new alerts only) | code scanning `codeql/<language>` |
+| zizmor (workflow security, default persona) | `secops.yml` `zizmor` | PR, weekly | fails on any finding | code scanning `zizmor` |
+| gitleaks (secrets) | `secops.yml` `gitleaks` | PR (its commits), weekly/dispatch (full history) | fails on a leak not in `.gitleaksignore` | code scanning `gitleaks` (values redacted) |
+| OSV-Scanner (`Cargo.lock`, hash-locked pip requirements) | `secops.yml` `osv-scanner` | PR, weekly | fails on a known vulnerability not in `osv-scanner.toml` | code scanning `osv-scanner` |
+| cargo-deny (licences, sources, bans, advisories) + cargo-audit | `ci.yml` `audit` | PR and a push to `upgrade/pqready`, not for text or scanner files alone | fails on an advisory / policy breach | job log |
+| Code-scanning triage (reviewed dismissals) | `code-scanning.yml` | push to `upgrade/pqready` changing the dismissals file, weekly, dispatch (`dry_run`) | none; dismisses alerts listed in `contrib/secops/code-scanning-dismissals.json` | job log, artifact `code-scanning-alerts` |
 | Dependabot | `.github/dependabot.yml` | GitHub | security updates only, grouped per ecosystem (cargo, github-actions, pip) | one PR per ecosystem |
 
 ## yolo's own Semgrep rules
