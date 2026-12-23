@@ -163,8 +163,9 @@ async fn check_payout_scheme(state: &State, last: &mut Option<PayoutScheme>, t: 
 
 /// A fixed Bonsai `--payout` (beta7): no job pays it unless the node says a Bonsai address may be paid
 /// in the next block (`getblockchaininfo.pqfeatures.bonsai.nextblock`), asked once per parent and
-/// again after `Limits::scheme_recheck`. With no answer the last one stands, and before any answer
-/// no job is built: a block that pays it too early is refused.
+/// again after `Limits::scheme_recheck`. With no answer the last one stands for the same parent only:
+/// on a new parent, which after a reorganisation can be below the first use, no job is built until
+/// the node answers. A block that pays the address too early is refused.
 async fn check_bonsai_payout(state: &State, address: &str, last: &mut Option<PayoutScheme>, t: &mut BlockTemplate) {
     let parent = t.previousblockhash.to_ascii_lowercase();
     if let Some(l) = last.as_ref().filter(|l| l.parent == parent && l.at.elapsed() < state.limits.scheme_recheck) {
@@ -176,8 +177,8 @@ async fn check_bonsai_payout(state: &State, address: &str, last: &mut Option<Pay
     let inactive = match on_own_thread("yolo-scheme", move || rpc.getblockchaininfo()).await {
         Ok(Ok(info)) => !crate::pq::bonsai_usable(&info),
         answer => {
-            debug!("--payout Bonsai check: {:?} (the last verdict stands; asked again at the next poll)", answer.map(|r| r.map(|_| ())));
-            t.payout_scheme_inactive = was.unwrap_or(true);
+            debug!("--payout Bonsai check: {:?} (no new verdict on this parent; asked again at the next poll)", answer.map(|r| r.map(|_| ())));
+            t.payout_scheme_inactive = last.as_ref().is_none_or(|l| l.parent != parent || l.inactive);
             return;
         }
     };

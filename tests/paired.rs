@@ -77,6 +77,7 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     // gets no answer), `x-test-submit-fail-once` (the next submitblock gets no
                     // answer and is not recorded), `x-test-submit-delay-ms` (submitblock is slow),
                     // `x-test-pqfeatures` (`getblockchaininfo.pqfeatures`, absent on a node before beta7),
+                    // `x-test-no-info` (getblockchaininfo gets no answer),
                     // `x-test-no-falcon` (getcoinbasetemplatefor refuses an `rqf` address: no Falcon height).
                     let method = body["method"].as_str().unwrap_or("").to_string();
                     if method == "getcoinbasetemplatefor" {
@@ -86,6 +87,9 @@ async fn fake_node(template: Arc<Mutex<Value>>, submitted: Arc<Mutex<Vec<String>
                     }
                     let switch = |k: &str| template.lock().unwrap().get(k).cloned().unwrap_or(Value::Null);
                     if method == "getblocktemplate" && switch("x-test-down") == json!(true) {
+                        return;
+                    }
+                    if method == "getblockchaininfo" && switch("x-test-no-info") == json!(true) {
                         return;
                     }
                     if method == "submitblock" {
@@ -1475,6 +1479,36 @@ async fn a_bonsai_payout_builds_no_job_before_its_time() {
     let j = m.job_on(&pool.template).await;
     assert_eq!(m.submit(3, &j).await["result"], json!(true));
     assert!(submitted_coinbase(&pool).vout.iter().any(|o| o.value > 0 && hex::encode(&o.script_pubkey) == script));
+}
+
+/// Beta7: a fixed Bonsai --payout, allowed on one parent, and a node that then does not say whether it
+/// is on the next one (a reorganisation can go back below the first use): no job on the new parent
+/// until the node answers. On the parent it did answer for, its answer stands.
+#[tokio::test]
+async fn a_bonsai_payout_does_not_carry_the_verdict_to_a_new_parent() {
+    let (address, _) = bonsai_vector();
+    let limits = yolo::Limits { scheme_recheck: Duration::from_millis(100), ..yolo::Limits::default() };
+    let pool = start_with(None, Some(&address), false, Duration::ZERO, limits, |t| {
+        t["x-test-pqfeatures"] = bonsai_feature(true);
+    })
+    .await;
+    let inactive = || pool.state.lock().template.as_ref().unwrap().payout_scheme_inactive;
+    let mut m = Miner::connect(pool.addr).await;
+    assert_eq!(m.authorize("w").await["result"], json!(true));
+    let _ = m.job_on(&pool.template).await;
+    // the same parent, asked again after `scheme_recheck` and not answered: the answer stands
+    pool.template.lock().unwrap()["x-test-no-info"] = json!(true);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!inactive(), "the node's answer stands for its own parent");
+    // a new parent and still no answer: no job
+    new_block(&pool.template, 23);
+    wait_parent(&pool).await;
+    assert!(inactive(), "an answer for another parent is not used");
+    assert!(m.notify(1500).await.is_none(), "no job on a parent the node has not answered for");
+    // it answers: jobs again, on the same parent
+    pool.template.lock().unwrap()["x-test-no-info"] = json!(false);
+    let _ = m.job_on(&pool.template).await;
+    assert!(!inactive());
 }
 
 /// PQREADY step 1 begins while a legacy miner is connected: it is warned once, as a new one is.
