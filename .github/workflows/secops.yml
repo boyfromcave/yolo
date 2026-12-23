@@ -4,7 +4,7 @@ name: secops
 # (SARIF, its own category) and the run summary; none opens a PR or an issue.
 #
 #   zizmor        every workflow under .github/workflows (default persona); fails on any finding.
-#   gitleaks      PR: the PR's own commits, fails on a new leak. Nightly / dispatch: full history.
+#   gitleaks      PR: the PR's own commits, fails on a new leak. Weekly / dispatch: full history.
 #   osv-scanner   every lockfile (Cargo.lock, the hash-locked pip requirements); fails on a known vuln
 #                 not listed in osv-scanner.toml.
 #   Rust          cargo-deny + cargo-audit run in ci.yml's `audit` job (kept there, not duplicated).
@@ -12,11 +12,10 @@ name: secops
 # Tools are pinned to exact releases, checked against the sha256 recorded here (binaries) or
 # hash-locked (pip --require-hashes). Actions are pinned by commit; the comment carries the tag.
 on:
-  push:
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+  # Compute (2026-12-23, see ci.yml): every pull request, and once a week for newly published advisories.
   pull_request:
   schedule:
-    - cron: '43 3 * * *'
+    - cron: '43 3 * * 1'
   workflow_dispatch:
 
 permissions: {}

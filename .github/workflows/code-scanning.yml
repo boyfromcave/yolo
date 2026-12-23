@@ -8,15 +8,15 @@
 # is fixed in code, never listed there.
 #
 # The job's own GITHUB_TOKEN carries security-events: write, which the API needs; the workflow
-# changes nothing else. It runs on a push that changes the dismissals file, nightly (alerts a new
+# changes nothing else. It runs on a push that changes the dismissals file, weekly (alerts a new
 # scan re-opens are re-dismissed while their entry stands), and by hand. `dry_run` only prints.
 name: code-scanning
 on:
   push:
-    branches: ['upgrade/vault']
+    branches: ['upgrade/pqready']
     paths: ['contrib/secops/code-scanning-dismissals.json', '.github/workflows/code-scanning.yml']
   schedule:
-    - cron: '53 3 * * *'
+    - cron: '53 4 * * 1'   # after secops' weekly run
   workflow_dispatch:
     inputs:
       dry_run:
