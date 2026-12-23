@@ -14,16 +14,17 @@
 #                          docs/plans/kogany/ci-design.md), else a build at the commit
 #
 # Third-party actions are pinned by commit, never by tag; the comment carries the tag (bump both).
+# Compute (2026-12-23): GitHub switched this repository's workflows off for the compute they used. So: one run per pull
+# request, one after a merge into the live line, nothing on other branches, nothing nightly, nothing for text alone.
 name: ci
 
 on:
   push:
-    # The one branch list: harden/yellowback (P1 hardening), upgrade/vault (the network upgrade),
-    # main (the branch of record, AGENTS.md rule 2), vaults/kogany-compat (the kogany work's
-    # integration branch, kogany plan §4.2 rule 0).
-    branches: &branches [main, harden/yellowback, upgrade/vault, upgrade/yugen, upgrade/pqready, vaults/kogany-compat]
+    # The live line only; an earlier line is built by hand (workflow_dispatch).
+    branches: [upgrade/pqready]
+    paths-ignore: &text ['**/*.md', 'docs/**']
   pull_request:
-    branches: *branches
+    paths-ignore: *text
   workflow_dispatch:
     inputs:
       tier:
@@ -55,7 +56,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS after a merge and by hand only
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

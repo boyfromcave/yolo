@@ -5,11 +5,11 @@ name: codeql
 # codeql/<language>) only; pre-existing alerts never fail a PR (GitHub's code scanning check decides
 # what a PR introduces).
 on:
-  push:
-    branches: [upgrade/vault, upgrade/yugen, upgrade/pqready]
+  # Compute (2026-12-23, see ci.yml): a pull request that changes code, and once a month for new queries.
   pull_request:
+    paths: ['**/*.rs', '**/Cargo.toml', 'Cargo.lock', '.github/workflows/**']
   schedule:
-    - cron: '29 4 * * 1'
+    - cron: '29 4 1 * *'
   workflow_dispatch:
 
 permissions: {}

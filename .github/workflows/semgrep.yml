@@ -5,9 +5,8 @@ name: semgrep
 #
 #   pull_request          diff-aware scan against the PR's base: only findings the PR adds are reported,
 #                         and the job fails when one lands in a config.json "fail_on" bucket (critical).
-#   push (any branch but  full scan on the default branch; diff-aware against the default branch elsewhere.
-#   semgrep/**)           Report only. A push to the default branch also runs `sync`.
-#   nightly 02:17 UTC     full scan of the default branch, then `sync`.
+#   push to the default   full scan, then `sync`. Report only. No other branch runs on a push: its pull
+#   branch                request does.
 #   workflow_dispatch     full scan of the chosen ref; `sync` when it is the default branch and sync=true.
 #
 #   sync                  at most four PRs, one per bucket (critical 7 / high 30 / medium 90 / low 180 days),
@@ -21,11 +20,12 @@ name: semgrep
 # other workflows; set the repository secret SEMGREP_PR_TOKEN (contents + pull requests: write) to have CI
 # run on them. GITHUB_TOKEN also needs "Allow GitHub Actions to create and approve pull requests".
 on:
+  # Compute (2026-12-23, see ci.yml): the rules are pinned, so unchanged code gives the same findings: no schedule.
   push:
-    branches-ignore: ['semgrep/**']
+    branches: [upgrade/pqready]
+    paths-ignore: &text ['**/*.md', 'docs/**']
   pull_request:
-  schedule:
-    - cron: '17 2 * * *'
+    paths-ignore: *text
   workflow_dispatch:
     inputs:
       sync:
