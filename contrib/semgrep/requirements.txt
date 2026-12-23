@@ -8,7 +8,7 @@
 # Last regenerated 2026-10-23 with --exclude-newer 2026-10-21 (certifi's fix is newer than two weeks:
 # a security fix is taken when it ships); the opentelemetry-* train moved to 1.45.2 / 0.66b2 on
 # 2026-11-13 for GHSA-mf5v-w3w3-f6cg (--exclude-newer-package opentelemetry-*=2026-10-30, every other pin kept); wcmatch
-# moved to 11.2 (bracex 3.2.4) on 2026-11-22 for GHSA-53pm-wgxf-c6qf (override, every other pin kept).
+# moved to 13.0 (bracex 3.2.4) on 2026-12-23 for GHSA-5fhc-4v76-7q52 (override, every other pin kept).
 annotated-types==0.8.0 \
     --hash=sha256:13b2beaad985e05e2d6407ee4c4f35590b11f8d693a258a561055cac8f64cab7 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
@@ -1062,9 +1062,9 @@ uvicorn==0.54.0 \
     --hash=sha256:505bdb0f318731d45f1f712071fc781a8981f6847a31c902c9f5e652d4f67faf \
     --hash=sha256:a2e33cbfaa0306f8e6b0c13e0cb89d7d7a2da3e62b90c66e18c33d9807b28620
     # via mcp
-wcmatch==11.2 \
-    --hash=sha256:1605bde546fbde4c063628c7d89eda486909fd4337e51d73a873987fbcb2554c \
-    --hash=sha256:952bab83c75c233836007a69550a3a8753cf06964c1eb3b84ff11ad5bff1c272
+wcmatch==13.0 \
+    --hash=sha256:361b2da2edc9bc70dc0ca2ac4b7c5b7d2739f922b6e340e711a53dfdd3f89822 \
+    --hash=sha256:ca57423a80aed39b7fb7f8b5def379df1eeab7b7a9c413e34f5a45c8a119e70c
     # via
     #   --override contrib/semgrep/security-overrides.txt
     #   semgrep
