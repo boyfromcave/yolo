@@ -1,7 +1,7 @@
 # Semgrep scanning
 
 Static analysis with [Semgrep Community Edition](https://github.com/semgrep/semgrep) (the free, LGPL-2.1
-CLI; no account, no Pro engine, nothing paid) on every push, every PR and nightly, with its
+CLI; no account, no Pro engine, nothing paid) on every PR, on a push to the default branch and weekly, with its
 findings grouped by severity into **at most four PRs**, one per bucket, each with its own SLA. The same
 pattern is in `ycash-dd`, `ycash6` and `librustzcash6`: the workflow, `scan.py`, `triage.py` and
 `requirements.txt` are identical in all three; `config.json` (what to scan), `accepted.json` and `rules/`
@@ -42,8 +42,7 @@ the PRs and `dry_run` to only print what it would do.
 |---|---|---|
 | `pull_request` | diff-aware against the PR base | step summary, code scanning; **fails on a new `critical` finding** (`fail_on`) |
 | push to the default branch | full | step summary, code scanning, then `sync` |
-| push to any other branch (not `semgrep/**`) | diff-aware against the default branch | report only |
-| nightly 02:17 UTC | full, default branch | then `sync` |
+| weekly, Monday 03:17 UTC | full, default branch | then `sync` |
 | `workflow_dispatch` | full, chosen ref | `sync` when the ref is the default branch |
 
 ## Rule libraries

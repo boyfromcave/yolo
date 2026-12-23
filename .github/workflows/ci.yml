@@ -1,7 +1,7 @@
 # yolo CI (audit I-13, I-7; workspace CI/CD design 2026-10-06).
 #
-# Push / PR tier (every push and pull request on the branches below):
-#   check (ubuntu, macos)  fmt, clippy (-D warnings), build (plain and --features regtest), test,
+# Push / PR tier (a pull request, and a push to the live line, unless only text or the scanners' files change):
+#   check (ubuntu; macos after a merge and by hand)  fmt, clippy (-D warnings), build (plain and --features regtest), test,
 #                          with the toolchain rust-toolchain.toml pins
 #   audit (ubuntu)         cargo deny (licences, sources, bans, advisories) + cargo audit
 # Nightly tier (workflow_dispatch with tier=nightly; component repos carry no schedule, the node
@@ -22,7 +22,7 @@ on:
   push:
     # The live line only; an earlier line is built by hand (workflow_dispatch).
     branches: [upgrade/pqready]
-    paths-ignore: &text ['**/*.md', 'docs/**']
+    paths-ignore: &text ['**/*.md', 'docs/**', 'contrib/semgrep/**', 'contrib/secops/**']
   pull_request:
     paths-ignore: *text
   workflow_dispatch:
