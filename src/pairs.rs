@@ -832,6 +832,16 @@ mod tests {
         assert!(PayoutKind::classify(&va(true, Some(&format!("20{}54c2", "11".repeat(32))), Some(4)), None).is_none());
         assert!(PayoutKind::classify(&va(true, Some(&format!("20{}52c3", "11".repeat(32))), None), None).is_none());
         assert!(PayoutKind::classify(&va(true, Some(&format!("20{}52c3", "11".repeat(32))), Some(2)), None).is_none());
+        // the node's Bonsai and multisig vectors: scheme 3 with the vector script is a payout; a
+        // multisig script is not, even if a node named it scheme 2
+        let bonsai: serde_json::Value = serde_json::from_str(include_str!("../tests/vectors/pq_bonsai_vectors.json")).unwrap();
+        let bscript = bonsai["keys"][0]["script"].as_str().unwrap();
+        assert_eq!(PayoutKind::classify(&va(true, Some(bscript), Some(3)), None), Some(PayoutKind::Pq(hex::decode(bscript).unwrap())));
+        assert!(PayoutKind::classify(&va(true, Some(bscript), Some(2)), None).is_none(), "scheme 2 but OP_3 in the script");
+        let ms: serde_json::Value = serde_json::from_str(include_str!("../tests/vectors/pq_multisig_static.json")).unwrap();
+        let mscript = ms["policies"][0]["script"].as_str().unwrap();
+        assert!(PayoutKind::classify(&va(true, Some(mscript), Some(2)), None).is_none());
+        assert!(PayoutKind::classify(&va(true, Some(mscript), None), None).is_none());
         assert_eq!(PayoutKind::classify(&va(true, Some(p2pkh), None), None).unwrap().swap_script(), Some(&hex::decode(p2pkh).unwrap()[..]));
         // a script of no known shape, and a valid answer without a script, are refused
         assert!(PayoutKind::classify(&va(true, Some(&pq), None), None).is_none());
@@ -1244,6 +1254,28 @@ mod tests {
         // nothing to leave out: the same template
         let plain = Arc::new(base);
         assert!(Arc::ptr_eq(&template_for(&PayoutKind::Sapling, &plain), &plain));
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::multisig_refusal;
+
+    #[test]
+    fn multisig_addresses_are_refused_with_a_reason() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tests/vectors/pq_multisig_static.json")).unwrap();
+        for p in v["policies"].as_array().unwrap() {
+            for (net, prefix) in [("main", "sqk"), ("test", "tqk"), ("regtest", "rqk")] {
+                let a = p["addresses"][net].as_str().unwrap();
+                assert!(a.starts_with(prefix), "{}", a);
+                let why = multisig_refusal(a).unwrap_or_else(|| panic!("{} was not refused", a));
+                assert!(why.contains("(multisig) address"), "{}", why);
+                assert!(!why.contains('"') && !why.contains('\\'), "written into a JSON string as is");
+            }
+        }
+        for a in ["rqb2f56XY1WHfWLDaGk7ros6HMDgMWUmpZMziUinmpqkctgh5Sz2X", "rqf1", "sqs1", "s1abc"] {
+            assert!(multisig_refusal(a).is_none(), "{}", a);
+        }
     }
 }
 

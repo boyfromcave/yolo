@@ -258,12 +258,16 @@ mod tests {
             assert_eq!(u64::from(a.scheme), x["scheme"].as_u64().unwrap(), "{}", address);
             assert_eq!(hex::encode(a.key_hash), x["keyhash"].as_str().unwrap(), "{}", address);
             let prefix = match (a.network, a.scheme) {
+                (Network::Main, 1) => "sqs",
                 (Network::Main, 2) => "sqf",
-                (Network::Main, _) => "sqs",
+                (Network::Main, 3) => "sqb",
+                (Network::Test, 1) => "tqs",
                 (Network::Test, 2) => "tqf",
-                (Network::Test, _) => "tqs",
+                (Network::Test, 3) => "tqb",
+                (Network::Regtest, 1) => "rqs",
                 (Network::Regtest, 2) => "rqf",
-                (Network::Regtest, _) => "rqs",
+                (Network::Regtest, 3) => "rqb",
+                _ => panic!("{} has scheme {}", address, a.scheme),
             };
             assert!(address.starts_with(prefix), "{} has the prefix {}", address, prefix);
             assert!(is_pq_script(&a.script()));
@@ -288,19 +292,28 @@ mod tests {
         hex::encode(sha2::Sha256::digest(b))
     }
 
-    /// Beta7. `pq_bonsai_vectors.json` is a byte-identical copy of ycash6 `src/test/data/` at `fcb4dd35d`,
-    /// `pq_multisig_static.json` of the workspace's `scripts/data/` at `9ecbaa7`.
+    /// Beta7. `pq_bonsai_vectors.json` and `pq_multisig_static.json` are byte-identical copies of
+    /// ycash6 `src/test/data/` at `55f5f42b8`.
     #[test]
     fn beta7_vectors() {
         let file = include_str!("../tests/vectors/pq_bonsai_vectors.json");
-        assert_eq!(sha256_hex(file.as_bytes()), "f58582c7bb02748bb977266102f30080fa0578138add21f869bb4075a53161e4");
+        assert_eq!(sha256_hex(file.as_bytes()), "3559a45209da5d471b9454fb88238586d35e7a2e8bfe4319ac4b301377b71a75");
         let v: serde_json::Value = serde_json::from_str(file).unwrap();
+        assert_eq!(v["scheme"].as_u64(), Some(3));
+        assert_eq!(v["spends"].as_array().unwrap().len(), 46);
+        for name in ["root-first-byte", "root-last-byte", "second-counter-layer-1", "second-counter-layer-2", "digit-sum-233-layer-2"] {
+            assert!(v["spends"].as_array().unwrap().iter().any(|s| s["name"] == name), "missing spend {}", name);
+        }
         for k in v["keys"].as_array().unwrap() {
-            for (name, network) in [("main", Network::Main), ("test", Network::Test), ("regtest", Network::Regtest)] {
-                let a = decode_address(k["addresses"][name].as_str().unwrap()).unwrap();
+            for (name, network, prefix) in [("main", Network::Main, "sqb"), ("test", Network::Test, "tqb"), ("regtest", Network::Regtest, "rqb")] {
+                let address = k["addresses"][name].as_str().unwrap();
+                assert!(address.starts_with(prefix), "{} has the prefix {}", address, prefix);
+                let a = decode_address(address).unwrap();
                 assert_eq!((a.network, a.scheme, hex::encode(a.key_hash)), (network, 3, k["keyhash"].as_str().unwrap().to_string()));
                 assert_eq!(hex::encode(a.script()), k["script"].as_str().unwrap());
                 assert!(is_bonsai_script(&a.script()));
+                assert_eq!(a.script()[33], 0x53);
+                assert_eq!(a.script()[34], OP_CHECKPQSIG);
             }
         }
         for x in v["invalid_addresses"].as_array().unwrap() {
@@ -404,6 +417,9 @@ mod tests {
         cb.sapling_outputs = 0;
         cb.vout = vec![TxOut { value: 5, script_pubkey: pq.clone() }];
         assert!(check_coinbase_pq_only(&cb).is_ok());
+        let bonsai: serde_json::Value = serde_json::from_str(include_str!("../tests/vectors/pq_bonsai_vectors.json")).unwrap();
+        cb.vout[0].script_pubkey = hex::decode(bonsai["keys"][0]["script"].as_str().unwrap()).unwrap();
+        assert!(check_coinbase_pq_only(&cb).is_ok(), "a Bonsai key-hash script is a PQ coinbase output");
         cb.vout.push(TxOut { value: 0, script_pubkey: vec![0x6a, 0x01, 0x00] });
         assert!(check_coinbase_pq_only(&cb).is_ok(), "a zero-value data output is not checked");
         cb.vout.push(TxOut { value: 1, script_pubkey: p2pkh });
