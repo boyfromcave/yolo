@@ -74,7 +74,11 @@ node (see *Regtest quick start*).
 The label is 1 to 32 characters of `A-Z a-z 0-9 _ -`, everything after the first `.`; it is shown
 in the log and on `/status` only, and never changes who is paid.
 
-**Post-quantum miners: mine to an address from ycashd or yewd.** A block reward paid to a
+**Post-quantum miners: mine to an address from ycashd or yewd.** This paragraph and the next apply
+before step 1 of the post-quantum coinbase rule ([Post-quantum payouts](#post-quantum-payouts)).
+Mainnet and the slow testnet have no step heights yet, so they apply there; the fast testnet is
+past step 1 (527,008). From step 1 a mature reward at a post-quantum address is spent as an
+ordinary coin, with no shielding. Before step 1, a block reward paid to a
 post-quantum address is a coinbase, and the network lets a coinbase move only to shielded
 recipients, with no change. Today only the ycashd wallet (Ycash 6.22.0-beta3 or later, either node
 line) and yewd (the wallet beside koganyd, in the [yew](https://github.com/boyfromcave/yew)
@@ -90,7 +94,7 @@ yewd (`-mnemonicfile=<file>`, a new wallet, which scans from genesis), `z_sendma
 amount from the post-quantum address to a Sapling address of that wallet (yewd's `z_shieldcoinbase`
 also moves a post-quantum reward, at the exact amount with no change: a yewd-only extension;
 ycashd's does not), then send it on. The
-full procedure is in the [yewd README](https://github.com/boyfromcave/yew/blob/upgrade/vault/yewd/README.md#recovering-a-mining-reward-paid-to-a-yew-address).
+full procedure is in the [yewd README](https://github.com/boyfromcave/yew/blob/upgrade/pqready/yewd/README.md#recovering-a-mining-reward-paid-to-a-yew-address).
 
 **How each miner is paid in full.** A miner who finds a block gets the block subsidy plus every
 fee of the transactions in that block. The only thing that can come out of it is the
@@ -175,10 +179,11 @@ repository; this is what yolo does about it.
 
 yolo reads the rule from the template: `getblocktemplate` returns
 `"pqcoinbase": {"step": 0|1|2, "step1height": n, "step2height": n}` on a network with a step 1
-height (a height not set reads -1; the object is absent elsewhere, which today is every public
-network, and yolo then behaves as before). A template is PQ-only when `step` is 2 or
+height (a height not set reads -1; the object is absent elsewhere, which today is mainnet and
+the slow testnet, and yolo then behaves as before). A template is PQ-only when `step` is 2 or
 `height >= step2height >= 0`. `/status` shows the rule as `pqcoinbase` (with `pqOnly`), and the log
-says when the step changes. No height is set on any public network yet.
+says when the step changes. Mainnet and the slow testnet have no heights yet; the fast testnet has
+step 1 at 527,008 and step 2 at 535,072.
 
 The refusal a miner sees at step 2 names the fix:
 
