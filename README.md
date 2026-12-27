@@ -74,7 +74,10 @@ node (see *Regtest quick start*).
 The label is 1 to 32 characters of `A-Z a-z 0-9 _ -`, everything after the first `.`; it is shown
 in the log and on `/status` only, and never changes who is paid.
 
-**Post-quantum miners: mine to an address from ycashd or yewd.** A block reward paid to a
+**Post-quantum miners: mine to an address from ycashd or yewd.** This paragraph and the next hold
+until step 1 of the post-quantum coinbase rule ([Post-quantum payouts](#post-quantum-payouts)), which is
+mainnet today (no heights set); from step 1 a mature reward at a post-quantum address is spent
+as an ordinary coin, with no shielding. Before step 1, a block reward paid to a
 post-quantum address is a coinbase, and the network lets a coinbase move only to shielded
 recipients, with no change. Today only the ycashd wallet (Ycash 6.22.0-beta3 or later, either node
 line) and yewd (the wallet beside koganyd, in the [yew](https://github.com/boyfromcave/yew)
