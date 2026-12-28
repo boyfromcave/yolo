@@ -1,0 +1,14 @@
+{
+ "bucket": "low",
+ "sla_days": 180,
+ "findings": [
+  {
+   "fingerprint": "616fc8115040c619",
+   "rule": "trailofbits.rs.panic-in-function-returning-result",
+   "path": "tests/paired.rs",
+   "line": 1269,
+   "first_seen": "2026-12-23",
+   "due": "2027-06-21"
+  }
+ ]
+}
